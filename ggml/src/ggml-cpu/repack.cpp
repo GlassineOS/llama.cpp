@@ -13,6 +13,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <type_traits>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
 
@@ -4551,6 +4553,212 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
+// ---- QS2/QS3 (lfm3 lowbit): 4 weight rows interleaved, kernels for AArch64 NEON without dotprod ----
+// Layout of 4 rows r0..r3, one block of 32 each: d[4]; qs[32] = r0.qs[8] r1.qs[8] r2.qs[8] r3.qs[8] (so one 16-byte
+// load holds a row pair, and a shift by 2k gives elements 8k..8k+7 of both rows); QS3 adds qh[16]: for the pair
+// (r0,r1) byte t = (bits of r0 elements t, t+8, t+16, t+24 at 0..3) | (same for r1 at 4..7), then the pair (r2,r3).
+// sum((2c-(2^b-1)) * y) = 2*sum(c*y) - (2^b-1)*sum(y); c*y over one block fits int16 (4 products <= 7*128 each).
+typedef struct { ggml_half d[4]; uint8_t qs[32]; } block_qs2x4;
+typedef struct { ggml_half d[4]; uint8_t qs[32]; uint8_t qh[16]; } block_qs3x4;
+static_assert(sizeof(block_qs2x4) == 4 * sizeof(block_qs2), "qs2x4 size");
+static_assert(sizeof(block_qs3x4) == 4 * sizeof(block_qs3), "qs3x4 size");
+
+extern "C" void ggml_repack_qs_4rows(int nbits, void * GGML_RESTRICT dst, const void * GGML_RESTRICT src, int64_t nrow, int64_t nblocks) {
+    for (int64_t b = 0; b < nrow; b += 4) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            if (nbits == 2) {
+                const block_qs2 * s = (const block_qs2 *) src + b * nblocks + x;
+                block_qs2x4 * o = (block_qs2x4 *) dst + (b / 4) * nblocks + x;
+                for (int r = 0; r < 4; r++) { o->d[r] = s[r * nblocks].d; memcpy(o->qs + 8 * r, s[r * nblocks].qs, 8); }
+            } else {
+                const block_qs3 * s = (const block_qs3 *) src + b * nblocks + x;
+                block_qs3x4 * o = (block_qs3x4 *) dst + (b / 4) * nblocks + x;
+                memset(o->qh, 0, 16);
+                for (int r = 0; r < 4; r++) {
+                    o->d[r] = s[r * nblocks].d; memcpy(o->qs + 8 * r, s[r * nblocks].qs, 8);
+                    for (int t = 0; t < 8; t++) {
+                        for (int k = 0; k < 4; k++) {
+                            const int hb = (s[r * nblocks].qh[k] >> t) & 1;     // bit 2 of element 8k+t
+                            o->qh[8 * (r / 2) + t] |= (uint8_t) (hb << (k + 4 * (r % 2)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// codes c_k (k = 0..3) of a row pair: lanes 0..7 = first row elements 8k..8k+7, lanes 8..15 = second row
+static inline void qs_unpack_pair(int nbits, const uint8_t * qs, const uint8_t * qh, uint8x16_t c[4]) {
+    const uint8x16_t q  = vld1q_u8(qs);
+    const uint8x16_t m3 = vdupq_n_u8(3);
+    c[0] = vandq_u8(q, m3);
+    c[1] = vandq_u8(vshrq_n_u8(q, 2), m3);
+    c[2] = vandq_u8(vshrq_n_u8(q, 4), m3);
+    c[3] = vshrq_n_u8(q, 6);
+    if (nbits == 3) {
+        const uint8x8_t  h8 = vld1_u8(qh);
+        const uint8x16_t h  = vcombine_u8(vand_u8(h8, vdup_n_u8(15)), vshr_n_u8(h8, 4));
+        const uint8x16_t m4 = vdupq_n_u8(4);
+        c[0] = vorrq_u8(c[0], vandq_u8(vshlq_n_u8(h, 2), m4));
+        c[1] = vorrq_u8(c[1], vandq_u8(vshlq_n_u8(h, 1), m4));
+        c[2] = vorrq_u8(c[2], vandq_u8(h, m4));
+        c[3] = vorrq_u8(c[3], vandq_u8(vshrq_n_u8(h, 1), m4));
+    }
+}
+
+// sum(c*y) for the two rows of a pair; y[k] = 8 activations matching lanes of c[k]
+static inline int32x4_t qs_pair_sums(const uint8x16_t c[4], const int8x8_t y[4]) {
+    int16x8_t a = vmull_s8(vget_low_s8 (vreinterpretq_s8_u8(c[0])), y[0]);
+    int16x8_t b = vmull_s8(vget_high_s8(vreinterpretq_s8_u8(c[0])), y[0]);
+    for (int k = 1; k < 4; k++) {
+        a = vmlal_s8(a, vget_low_s8 (vreinterpretq_s8_u8(c[k])), y[k]);
+        b = vmlal_s8(b, vget_high_s8(vreinterpretq_s8_u8(c[k])), y[k]);
+    }
+    return vpaddq_s32(vpaddlq_s16(a), vpaddlq_s16(b));   // [a01, a23, b01, b23]
+}
+
+static inline int32_t qs_sum_y(const int8x8_t y[4]) {
+    return vaddlvq_s16(vaddq_s16(vaddl_s8(y[0], y[1]), vaddl_s8(y[2], y[3])));
+}
+
+static inline float32x4_t qs_d4(const ggml_half * d) {
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16((const uint16_t *) d)));
+}
+
+template <int NBITS> static void qs_gemv(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nc) {
+    using BX = typename std::conditional<NBITS == 2, block_qs2x4, block_qs3x4>::type;
+    const int nb = n / QK_QS;
+    const int off = (1 << NBITS) - 1;
+    const block_q8_0 * a = (const block_q8_0 *) vy;
+    // per block: off * sum(y) and the activation scale / 2, shared by all row groups
+    int32_t oy[QK8_0 * 64]; float hy[QK8_0 * 64];
+    GGML_ASSERT(nb <= QK8_0 * 64);
+    for (int l = 0; l < nb; l++) {
+        int8x8_t y[4];
+        for (int k = 0; k < 4; k++) y[k] = vld1_s8(a[l].qs + 8 * k);
+        oy[l] = off * qs_sum_y(y); hy[l] = 0.5f * GGML_CPU_FP16_TO_FP32(a[l].d);
+    }
+    for (int x = 0; x < nc / 4; x++) {
+        const BX * b = (const BX *) vx + x * nb;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int l = 0; l < nb; l++) {
+            int8x8_t y[4];
+            for (int k = 0; k < 4; k++) y[k] = vld1_s8(a[l].qs + 8 * k);
+            uint8x16_t c[4];
+            qs_unpack_pair(NBITS, b[l].qs,      NBITS == 3 ? ((const block_qs3x4 *) &b[l])->qh     : nullptr, c);
+            const int32x4_t p01 = qs_pair_sums(c, y);
+            qs_unpack_pair(NBITS, b[l].qs + 16, NBITS == 3 ? ((const block_qs3x4 *) &b[l])->qh + 8 : nullptr, c);
+            const int32x4_t p23 = qs_pair_sums(c, y);
+            const int32x4_t sums = vpaddq_s32(p01, p23);
+            const int32x4_t si = vsubq_s32(vshlq_n_s32(sums, 1), vdupq_n_s32(oy[l]));
+            acc = vmlaq_f32(acc, vcvtq_f32_s32(si), vmulq_n_f32(qs_d4(b[l].d), hy[l]));
+        }
+        vst1q_f32(s + 4 * x, acc);
+    }
+}
+
+template <int NBITS> static void qs_gemm(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    using BX = typename std::conditional<NBITS == 2, block_qs2x4, block_qs3x4>::type;
+    const int nb = n / QK_QS;
+    const int off = (1 << NBITS) - 1;
+    int32_t oy[QK8_0 * 64][4]; float hy[QK8_0 * 64][4];
+    GGML_ASSERT(nb <= QK8_0 * 64);
+    for (int yr = 0; yr < nr / 4; yr++) {
+        const block_q8_0x4 * a = (const block_q8_0x4 *) vy + yr * nb;
+        for (int l = 0; l < nb; l++) {
+            for (int m = 0; m < 4; m++) {
+                int8x8_t y[4];
+                for (int k = 0; k < 4; k++) y[k] = vld1_s8(a[l].qs + 32 * k + 8 * m);
+                oy[l][m] = off * qs_sum_y(y); hy[l][m] = GGML_CPU_FP16_TO_FP32(a[l].d[m]);
+            }
+        }
+        for (int x = 0; x < nc / 4; x++) {
+            const BX * b = (const BX *) vx + x * nb;
+            float32x4_t acc[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
+            for (int l = 0; l < nb; l++) {
+                uint8x16_t c01[4], c23[4];
+                qs_unpack_pair(NBITS, b[l].qs,      NBITS == 3 ? ((const block_qs3x4 *) &b[l])->qh     : nullptr, c01);
+                qs_unpack_pair(NBITS, b[l].qs + 16, NBITS == 3 ? ((const block_qs3x4 *) &b[l])->qh + 8 : nullptr, c23);
+                const float32x4_t d4 = vmulq_n_f32(qs_d4(b[l].d), 0.5f);
+                for (int m = 0; m < 4; m++) {
+                    int8x8_t y[4];
+                    for (int k = 0; k < 4; k++) y[k] = vld1_s8(a[l].qs + 32 * k + 8 * m);   // 4x8 interleave
+                    const int32x4_t sums = vpaddq_s32(qs_pair_sums(c01, y), qs_pair_sums(c23, y));
+                    const int32x4_t si = vsubq_s32(vshlq_n_s32(sums, 1), vdupq_n_s32(oy[l][m]));
+                    acc[m] = vmlaq_f32(acc[m], vcvtq_f32_s32(si), vmulq_n_f32(d4, hy[l][m]));
+                }
+            }
+            for (int m = 0; m < 4; m++) vst1q_f32(s + (yr * 4 + m) * bs + 4 * x, acc[m]);
+        }
+    }
+}
+
+#else
+// scalar version of the same interleaved kernels (other architectures; used to check the integration on x86)
+static inline int qs_code_x4(int nbits, const uint8_t * qs, const uint8_t * qh, int r, int j) {
+    int c = (qs[8 * r + (j & 7)] >> (2 * (j >> 3))) & 3;
+    if (nbits == 3) c |= ((qh[8 * (r / 2) + (j & 7)] >> ((j >> 3) + 4 * (r % 2))) & 1) << 2;
+    return c;
+}
+template <int NBITS> static void qs_gemm_scalar(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const block_q8_0 * a1, const block_q8_0x4 * a4, int nr, int nc) {
+    using BX = typename std::conditional<NBITS == 2, block_qs2x4, block_qs3x4>::type;
+    const int nb = n / QK_QS, off = (1 << NBITS) - 1;
+    for (int m = 0; m < nr; m++) {
+        for (int x = 0; x < nc / 4; x++) {
+            const BX * b = (const BX *) vx + x * nb;
+            float acc[4] = { 0, 0, 0, 0 };
+            for (int l = 0; l < nb; l++) {
+                const uint8_t * qh = NBITS == 3 ? ((const block_qs3x4 *) &b[l])->qh : nullptr;
+                const int8_t * y; float dy; int sy = 0;
+                int8_t ybuf[32];
+                if (a1) { y = a1[l].qs; dy = GGML_CPU_FP16_TO_FP32(a1[l].d); }
+                else {
+                    const block_q8_0x4 * a = a4 + (m / 4) * nb;
+                    for (int k = 0; k < 4; k++) for (int i = 0; i < 8; i++) ybuf[8 * k + i] = a[l].qs[32 * k + 8 * (m % 4) + i];
+                    y = ybuf; dy = GGML_CPU_FP16_TO_FP32(a[l].d[m % 4]);
+                }
+                for (int j = 0; j < 32; j++) sy += y[j];
+                for (int r = 0; r < 4; r++) {
+                    int si = 0;
+                    for (int j = 0; j < 32; j++) si += qs_code_x4(NBITS, b[l].qs, qh, r, j) * y[j];
+                    acc[r] += (float) (2 * si - off * sy) * 0.5f * GGML_CPU_FP16_TO_FP32(b[l].d[r]) * dy;
+                }
+            }
+            for (int r = 0; r < 4; r++) s[m * bs + 4 * x + r] = acc[r];
+        }
+    }
+}
+template <int NBITS> static void qs_gemv(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nc) {
+    qs_gemm_scalar<NBITS>(n, s, 0, vx, (const block_q8_0 *) vy, nullptr, 1, nc);
+}
+template <int NBITS> static void qs_gemm(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    qs_gemm_scalar<NBITS>(n, s, bs, vx, nullptr, (const block_q8_0x4 *) vy, nr, nc);
+}
+#endif
+
+extern "C" void ggml_gemv_qs2_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) { GGML_UNUSED(bs); GGML_UNUSED(nr); qs_gemv<2>(n, s, vx, vy, nc); }
+extern "C" void ggml_gemv_qs3_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) { GGML_UNUSED(bs); GGML_UNUSED(nr); qs_gemv<3>(n, s, vx, vy, nc); }
+extern "C" void ggml_gemm_qs2_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) { qs_gemm<2>(n, s, bs, vx, vy, nr, nc); }
+extern "C" void ggml_gemm_qs3_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) { qs_gemm<3>(n, s, bs, vx, vy, nr, nc); }
+
+static int repack_qs_bl(struct ggml_tensor * t, int nbits, const void * GGML_RESTRICT data, size_t data_size) {
+    const int64_t nrow = ggml_nrows(t), nblocks = t->ne[0] / QK_QS;
+    GGML_ASSERT(data_size == (size_t) (nrow * nblocks) * (nbits == 2 ? sizeof(block_qs2) : sizeof(block_qs3)));
+    if (t->ne[1] % 4 != 0 || t->ne[0] % QK_QS != 0) {
+        return -1;
+    }
+    ggml_repack_qs_4rows(nbits, t->data, data, nrow, nblocks);
+    return 0;
+}
+template <> int repack<block_qs2, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) { return repack_qs_bl(t, 2, data, data_size); }
+template <> int repack<block_qs3, 8, 4>(struct ggml_tensor * t, const void * data, size_t data_size) { return repack_qs_bl(t, 3, data, data_size); }
+template <> void gemv<block_qs2, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemv_qs2_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
+template <> void gemv<block_qs3, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemv_qs3_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
+template <> void gemm<block_qs2, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemm_qs2_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
+template <> void gemm<block_qs3, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemm_qs3_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -4975,6 +5183,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_q2_K, 1, 16, GGML_TYPE_Q8_K> q2_K_16x1_q8_K;
 #endif
 
+    static const ggml::cpu::repack::tensor_traits<block_qs2, 8, 4, GGML_TYPE_Q8_0> qs2_4x8_q8_0;
+    static const ggml::cpu::repack::tensor_traits<block_qs3, 8, 4, GGML_TYPE_Q8_0> qs3_4x8_q8_0;
+    if ((cur->type == GGML_TYPE_QS2 || cur->type == GGML_TYPE_QS3) && cur->ne[1] % 4 == 0 && !getenv("GGML_QS_NO_REPACK")) {
+        return cur->type == GGML_TYPE_QS2 ? (const ggml::cpu::tensor_traits *) &qs2_4x8_q8_0 : (const ggml::cpu::tensor_traits *) &qs3_4x8_q8_0;
+    }
     if (cur->type == GGML_TYPE_Q4_0) {
         if (ggml_cpu_has_avx2() || (ggml_cpu_has_sve() && ggml_cpu_has_matmul_int8() && ggml_cpu_get_sve_cnt() == QK8_0)) {
             if (cur->ne[1] % 8 == 0) {
