@@ -1,5 +1,7 @@
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "ggml-cpu.h"
+#include <regex>
 #include "models/models.h"
 
 #include "ggml.h"
@@ -1569,6 +1571,57 @@ struct mtmd_model_loader {
             LOG_INF("\n");
             LOG_INF("%s: model size:         %.2f MiB\n", __func__, model_size / 1024.0 / 1024.0);
             LOG_INF("%s: metadata size:      %.2f MiB\n", __func__, ggml_get_mem_size(ctx_meta.get()) / 1024.0 / 1024.0);
+        }
+    }
+
+    static bool can_repack(const ggml_tensor * t, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) {
+        static const std::regex re("(attn_(q|k|v|out|gate)|ffn_(up|down|gate)|conv_pw[12]|conv2d_(in|out)_proj|pre_encode\\.out"
+                                   "|^mm\\.(a\\.mlp\\.)?[0-9]+|tfm\\.(in|out)_proj|code\\.proj_in)\\.weight$");
+        if (!ggml_is_quantized(t->type) || ggml_n_dims(t) != 2 || !std::regex_search(t->name, re)) {
+            return false;
+        }
+        // ask the backend with a dummy op, as llama_model_loader does
+        ggml_init_params ip = { ggml_tensor_overhead() * 4, nullptr, true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        ggml_tensor * w  = ggml_dup_tensor(ctx.get(), t);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, t->ne[0], 4);
+        ggml_tensor * op = ggml_mul_mat(ctx.get(), w, x);
+        ggml_backend_buffer_ptr tmp(ggml_backend_buft_alloc_buffer(buft, 0));
+        w->buffer = tmp.get();
+        return ggml_backend_dev_supports_op(dev, op);
+    }
+
+    static void alloc_repack(mtmd_model & model) {
+        auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto get_extra = (ggml_backend_dev_get_extra_bufts_t)
+            ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+        for (auto * b = get_extra ? get_extra(dev) : nullptr; b && *b; ++b) {
+            const size_t align = ggml_backend_buft_get_alignment(*b);
+            std::vector<ggml_tensor *> ts;
+            size_t size = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                if (!t->data && can_repack(t, *b, dev)) {
+                    ts.push_back(t);
+                    size += GGML_PAD(ggml_backend_buft_get_alloc_size(*b, t), align);
+                }
+            }
+            if (ts.empty()) {
+                continue;
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(*b, size));
+            if (!buf) {
+                continue;
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            char * p = (char *) ggml_backend_buffer_get_base(buf.get());
+            for (auto * t : ts) {
+                if (ggml_backend_tensor_alloc(buf.get(), t, p) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("failed to allocate repacked tensor");
+                }
+                p += GGML_PAD(ggml_backend_buft_get_alloc_size(*b, t), align);
+            }
+            LOG_INF("%s: %s: %zu tensors, %.1f MiB\n", __func__, ggml_backend_buft_name(*b), ts.size(), size / 1024.0 / 1024.0);
+            model.bufs_extra.push_back(std::move(buf));
         }
     }
 
@@ -4726,6 +4779,11 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
+            // CPU only: weights that are only ever the src0 of a mul_mat go to the repacked layout,
+            // like llama.cpp does for the text model
+            if (!no_alloc && buft == ggml_backend_cpu_buffer_type() && !getenv("MTMD_NO_REPACK")) {
+                alloc_repack(model);
+            }
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
@@ -4742,7 +4800,7 @@ struct mtmd_model_loader {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buffer_is_host(cur->buffer)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
