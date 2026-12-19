@@ -221,6 +221,74 @@ void ggml_vec_dot_q1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+// QS2/QS3 x Q8_0. The planar packing gives 8 consecutive elements per shift; a table maps codes to the odd
+// integers 2k-(2^b-1). Without dotprod the |v|<=7 x |y|<=127 products of a 32-block are summed in int16 (max 28448).
+static inline int32_t qs_dot32(int8x16_t va, int8x16_t vb, const int8_t * GGML_RESTRICT q8) {
+    const int8x16_t y0 = vld1q_s8(q8);
+    const int8x16_t y1 = vld1q_s8(q8 + 16);
+#if defined(__ARM_FEATURE_DOTPROD)
+    return vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), va, y0), vb, y1));
+#else
+    int16x8_t p = vmull_s8(vget_low_s8(va), vget_low_s8(y0));
+    p = vmlal_s8(p, vget_high_s8(va), vget_high_s8(y0));
+    p = vmlal_s8(p, vget_low_s8(vb),  vget_low_s8(y1));
+    p = vmlal_s8(p, vget_high_s8(vb), vget_high_s8(y1));
+    return vaddlvq_s16(p);
+#endif
+}
+
+void ggml_vec_dot_qs2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(n % QK_QS == 0); assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_qs2  * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    static const int8_t lut_v[16] = { -3, -1, 1, 3 };
+    const int8x16_t lut = vld1q_s8(lut_v);
+    const uint8x8_t m3 = vdup_n_u8(3);
+    float sumf = 0.0f;
+    for (int i = 0; i < n / QK_QS; i++) {
+        const uint8x8_t q = vld1_u8(x[i].qs);
+        const uint8x16_t a = vcombine_u8(vand_u8(q, m3), vand_u8(vshr_n_u8(q, 2), m3));
+        const uint8x16_t b = vcombine_u8(vand_u8(vshr_n_u8(q, 4), m3), vshr_n_u8(q, 6));
+        const int32_t sumi = qs_dot32(vqtbl1q_s8(lut, a), vqtbl1q_s8(lut, b), y[i].qs);
+        sumf += 0.5f * GGML_CPU_FP16_TO_FP32(x[i].d) * GGML_CPU_FP16_TO_FP32(y[i].d) * (float) sumi;
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_qs2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_qs3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(n % QK_QS == 0); assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_qs3  * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    static const int8_t  lut_v[16] = { -7, -5, -3, -1, 1, 3, 5, 7 };
+    static const uint8_t bit_v[8]  = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    const int8x16_t lut = vld1q_s8(lut_v);
+    const uint8x8_t bit = vld1_u8(bit_v);
+    const uint8x8_t m3 = vdup_n_u8(3);
+    const uint8x8_t m4 = vdup_n_u8(4);
+    float sumf = 0.0f;
+    for (int i = 0; i < n / QK_QS; i++) {
+        const uint8x8_t q = vld1_u8(x[i].qs);
+        const uint8_t * qh = x[i].qh;
+        const uint8x8_t c0 = vorr_u8(vand_u8(q, m3),               vand_u8(vtst_u8(vdup_n_u8(qh[0]), bit), m4));
+        const uint8x8_t c1 = vorr_u8(vand_u8(vshr_n_u8(q, 2), m3), vand_u8(vtst_u8(vdup_n_u8(qh[1]), bit), m4));
+        const uint8x8_t c2 = vorr_u8(vand_u8(vshr_n_u8(q, 4), m3), vand_u8(vtst_u8(vdup_n_u8(qh[2]), bit), m4));
+        const uint8x8_t c3 = vorr_u8(vshr_n_u8(q, 6),              vand_u8(vtst_u8(vdup_n_u8(qh[3]), bit), m4));
+        const int32_t sumi = qs_dot32(vqtbl1q_s8(lut, vcombine_u8(c0, c1)), vqtbl1q_s8(lut, vcombine_u8(c2, c3)), y[i].qs);
+        sumf += 0.5f * GGML_CPU_FP16_TO_FP32(x[i].d) * GGML_CPU_FP16_TO_FP32(y[i].d) * (float) sumi;
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_qs3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;

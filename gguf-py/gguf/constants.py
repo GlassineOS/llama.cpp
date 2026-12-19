@@ -603,6 +603,7 @@ class Keys:
         WEIGHT_NAMES         = "prism.hadamard.weight_names"
         INVERSE_WEIGHT_NAMES = "prism.hadamard.inverse_weight_names"
         GDN_V_GROUPED        = "prism.hadamard.gdn_v_grouped"
+        WEIGHT_BLOCK_SIZES   = "prism.hadamard.weight_block_sizes"
 
 
 #
@@ -7771,6 +7772,8 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    QS2     = 140
+    QS3     = 141
     PTQ1_0  = 143
 
 
@@ -8029,6 +8032,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.NVFP4:   (64, 4 + 32),
     GGMLQuantizationType.Q1_0:    (128, 2 + 16),
     GGMLQuantizationType.Q2_0:    (64, 2 + 16),
+    GGMLQuantizationType.QS2:     (32, 2 + 8),
+    GGMLQuantizationType.QS3:     (32, 2 + 8 + 4),
     GGMLQuantizationType.F8_E4M3: (1, 1),
     GGMLQuantizationType.PTQ1_0:  (128, 2 + 24 + 2),
 }

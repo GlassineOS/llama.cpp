@@ -203,6 +203,22 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+// QS2/QS3: symmetric even grids (no zero level), group 32, one fp16 scale.
+// qs[b] holds elements b, b+8, b+16, b+24 at bit shifts 0, 2, 4, 6 (so one shift gives 8 consecutive elements).
+// QS3 adds qh: bit t of qh[s] is the third bit (value 4) of element 8*s + t.
+#define QK_QS 32
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_QS / 4];
+} block_qs2;
+static_assert(sizeof(block_qs2) == sizeof(ggml_half) + QK_QS / 4, "wrong qs2 block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t qs[QK_QS / 4];
+    uint8_t qh[QK_QS / 8];
+} block_qs3;
+static_assert(sizeof(block_qs3) == sizeof(ggml_half) + QK_QS / 4 + QK_QS / 8, "wrong qs3 block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

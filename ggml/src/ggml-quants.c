@@ -459,6 +459,76 @@ void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
+// QS2/QS3 (see ggml-common.h). Reference quantizer: d = amax / h (round to nearest level), no search.
+static inline int qs_code(const void * blk, int nbits, int j) {
+    if (nbits == 2) {
+        const block_qs2 * b = (const block_qs2 *) blk;
+        return (b->qs[j & 7] >> (2 * (j >> 3))) & 3;
+    }
+    const block_qs3 * b = (const block_qs3 *) blk;
+    return ((b->qs[j & 7] >> (2 * (j >> 3))) & 3) | (((b->qh[j >> 3] >> (j & 7)) & 1) << 2);
+}
+static void quantize_row_qs_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, int nbits) {
+    assert(k % QK_QS == 0);
+    const int nb = k / QK_QS;
+    const int n  = 1 << nbits;
+    const float h = (n - 1) * 0.5f;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_QS; j++) {
+            amax = MAX(amax, fabsf(x[i*QK_QS + j]));
+        }
+        const float d  = amax / h;
+        const float id = d ? 1.0f / d : 0.0f;
+        uint8_t * qs; uint8_t * qh = NULL;
+        if (nbits == 2) {
+            block_qs2 * b = (block_qs2 *) y + i; b->d = GGML_FP32_TO_FP16(d); qs = b->qs;
+        } else {
+            block_qs3 * b = (block_qs3 *) y + i; b->d = GGML_FP32_TO_FP16(d); qs = b->qs; qh = b->qh;
+            memset(qh, 0, QK_QS / 8);
+        }
+        memset(qs, 0, QK_QS / 4);
+        for (int j = 0; j < QK_QS; j++) {
+            int c = (int) floorf(x[i*QK_QS + j] * id + h + 0.5f);
+            c = c < 0 ? 0 : (c > n - 1 ? n - 1 : c);
+            qs[j & 7] |= (uint8_t) ((c & 3) << (2 * (j >> 3)));
+            if (qh) {
+                qh[j >> 3] |= (uint8_t) (((c >> 2) & 1) << (j & 7));
+            }
+        }
+    }
+}
+void quantize_row_qs2_ref(const float * GGML_RESTRICT x, block_qs2 * GGML_RESTRICT y, int64_t k) { quantize_row_qs_ref(x, y, k, 2); }
+void quantize_row_qs3_ref(const float * GGML_RESTRICT x, block_qs3 * GGML_RESTRICT y, int64_t k) { quantize_row_qs_ref(x, y, k, 3); }
+void dequantize_row_qs2(const block_qs2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_QS == 0);
+    for (int i = 0; i < k / QK_QS; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_QS; j++) {
+            y[i*QK_QS + j] = ((float) qs_code(&x[i], 2, j) - 1.5f) * d;
+        }
+    }
+}
+void dequantize_row_qs3(const block_qs3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_QS == 0);
+    for (int i = 0; i < k / QK_QS; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_QS; j++) {
+            y[i*QK_QS + j] = ((float) qs_code(&x[i], 3, j) - 3.5f) * d;
+        }
+    }
+}
+size_t quantize_qs2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_qs2_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_QS2, n_per_row);
+}
+size_t quantize_qs3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_qs3_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_QS3, n_per_row);
+}
+
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
 
@@ -5730,6 +5800,14 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
+            } break;
+        case GGML_TYPE_QS2:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_qs2, data, nb);
+            } break;
+        case GGML_TYPE_QS3:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_qs3, data, nb);
             } break;
         case GGML_TYPE_Q4_0:
             {

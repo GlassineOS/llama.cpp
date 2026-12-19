@@ -2257,6 +2257,17 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_key(LLM_KV_PRISM_HADAMARD_AXIS, axis);
         ml.get_key(LLM_KV_PRISM_HADAMARD_SIGN_MODE, sign_mode);
         ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES, weight_names);
+        // optional: one block size per weight name (same order); block_size stays the default and the inverse tables' size
+        std::vector<int32_t> weight_block_sizes;
+        ml.get_arr(LLM_KV_PRISM_HADAMARD_WEIGHT_BLOCK_SIZES, weight_block_sizes, false);
+        if (!weight_block_sizes.empty() && weight_block_sizes.size() != weight_names.size()) {
+            throw std::runtime_error("prism.hadamard.weight_block_sizes must have one entry per weight name");
+        }
+        for (const int32_t b : weight_block_sizes) {
+            if (b <= 0 || (b & (b - 1)) != 0) {
+                throw std::runtime_error(format("invalid prism.hadamard weight block size: %d", b));
+            }
+        }
 
         if (block_size == 0 || (block_size & (block_size - 1)) != 0) {
             throw std::runtime_error(format("invalid prism.hadamard.block_size: %u", block_size));
@@ -2358,12 +2369,14 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
-        for (const auto & weight_name : weight_names) {
+        for (size_t wi = 0; wi < weight_names.size(); ++wi) {
+            const std::string & weight_name = weight_names[wi];
+            const uint32_t wblock = weight_block_sizes.empty() ? block_size : (uint32_t) weight_block_sizes[wi];
             if (!is_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
-            if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
+            if (!hdmd.weight_blocks.emplace(weight_name, wblock).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
             }
         }

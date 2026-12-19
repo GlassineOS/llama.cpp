@@ -183,6 +183,43 @@ void ggml_vec_dot_q1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf;
 }
 
+void quantize_row_qs2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) { quantize_row_qs2_ref(x, y, k); }
+void quantize_row_qs3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) { quantize_row_qs3_ref(x, y, k); }
+
+// QS2/QS3 x Q8_0: odd integer levels 2k-(2^b-1) times the q8 values, scaled by d*dy/2
+void ggml_vec_dot_qs2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_QS == 0); assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_qs2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < n / QK_QS; i++) {
+        int sumi = 0;
+        for (int j = 0; j < QK_QS; j++) {
+            const int c = (x[i].qs[j & 7] >> (2 * (j >> 3))) & 3;
+            sumi += (2*c - 3) * y[i].qs[j];
+        }
+        sumf += 0.5f * GGML_CPU_FP16_TO_FP32(x[i].d) * GGML_CPU_FP16_TO_FP32(y[i].d) * (float) sumi;
+    }
+    *s = sumf;
+}
+void ggml_vec_dot_qs3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_QS == 0); assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_qs3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < n / QK_QS; i++) {
+        int sumi = 0;
+        for (int j = 0; j < QK_QS; j++) {
+            const int c = ((x[i].qs[j & 7] >> (2 * (j >> 3))) & 3) | (((x[i].qh[j >> 3] >> (j & 7)) & 1) << 2);
+            sumi += (2*c - 7) * y[i].qs[j];
+        }
+        sumf += 0.5f * GGML_CPU_FP16_TO_FP32(x[i].d) * GGML_CPU_FP16_TO_FP32(y[i].d) * (float) sumi;
+    }
+    *s = sumf;
+}
+
 void ggml_vec_dot_q2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK2_0;
     const int nb = n / qk;
