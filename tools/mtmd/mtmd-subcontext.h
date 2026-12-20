@@ -166,6 +166,8 @@ struct mtmd_subctx_encode_params {
     float   flow_t = 0.0f;                    // FLOW_STEP: flow-matching time, 0 = noise
     int     n_steps   = 0;                    // steps of the flow-matching ODE solver (voxcpm2)
     bool * out_is_eos = nullptr;
+    std::vector<int32_t> sel; // lfm3a GEN_CODE: codebooks whose logits are wanted (empty: all)
+    bool lfm3a_proj_input = false; // lfm3a GEN_CODE: the graph takes the input projection of the hidden state as input
 
     // TOKENIZE: speech embedding rows of the produced codes
     std::vector<float> * out_code_embd = nullptr;
@@ -204,6 +206,12 @@ struct mtmd_subcontext {
     bool is_allocated = false;
 
     bool debug_output_embeddings = false;
+
+    // lfm3a GEN_CODE: the input projection of the hidden state is the same in every MaskGIT pass of a frame, run it once on its own
+    std::vector<float>    lfm3a_proj_h;   // hidden state it was computed for
+    std::vector<float>    lfm3a_proj_out; // n_embd * n_codebooks floats
+    std::shared_ptr<void> lfm3a_proj_galloc;
+    bool lfm3a_get_proj(const float * h, int n_threads);
 
     bool support_batch = false;
 

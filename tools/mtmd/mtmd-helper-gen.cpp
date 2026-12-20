@@ -132,6 +132,8 @@ public:
     virtual int32_t flush() = 0;
     // threads of the codec thread of the pipelines that have one, <= 0: decoded in the calling thread
     virtual void set_codec_threads(int32_t) {}
+    // depthformer passes per frame of the pipelines that have them (lfm3a: 2 or 3), <= 0: the default
+    virtual void set_passes(int32_t) {}
     // continuing a sequence (inp->n_past > 0) with the model's own text/audio switching
     virtual bool supports_continue() const { return false; }
     // mtmd_helper_gen_audio_inp::speed and loudness other than the defaults
@@ -1933,6 +1935,11 @@ private:
 
 // LFM3-Audio TTS, see generate() in the reference: each step samples a frame of codes by MaskGIT
 // and feeds its embedding back, the end-of-audio code stops
+#include <chrono>
+#include <ctime>
+static double tp_now(){ if (getenv("TTSPROF_CPU")) { timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; } return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+struct tp_acc{double ms[4]={0,0,0,0};int n[4]={0,0,0,0};~tp_acc(){fprintf(stderr,"TTSPROF text_decode %.1f ms x %d | sample_frame %.1f ms x %d | decode_wav %.1f ms x %d | frame_decode %.1f ms x %d\n",n[0]?ms[0]/n[0]:0,n[0],n[1]?ms[1]/n[1]:0,n[1],n[2]?ms[2]/n[2]:0,n[2],n[3]?ms[3]/n[3]:0,n[3]);}};
+static tp_acc g_tp;
 class lfm3a_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
 public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
@@ -2081,16 +2088,20 @@ public:
                 text_done = true;
                 speaking  = true;
             }
+            double t0 = tp_now();
             if (!decode(sampled)) {
                 return 1;
             }
+            g_tp.ms[0] += tp_now() - t0; g_tp.n[0]++;
         } else {
             std::vector<int32_t> codes;
             const float * fb = nullptr;
             bool is_eos = false;
+            double t1 = tp_now();
             if (!sample_frame(h_state_in, codes, &fb, &is_eos)) {
                 return 1;
             }
+            g_tp.ms[1] += tp_now() - t1; g_tp.n[1]++;
             if (is_eos) {
                 if (!continuing) {
                     // TTS: the end of audio ends the generation
@@ -2107,17 +2118,21 @@ public:
             } else {
                 hist.insert(hist.end(), codes.begin(), codes.end());
                 // the codec runs on its own thread while the backbone decodes the next step
+                double t2 = tp_now();
                 if (!decode_wav(codes.data(), codes.size())) {
                     return 1;
                 }
+                g_tp.ms[2] += tp_now() - t2; g_tp.n[2]++;
             }
             decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
             batch_embd.set_position_normal(pos, seq_id);
             batch_embd.logits[0] = 1;
+            double t3 = tp_now();
             if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
                 return 1;
             }
+            g_tp.ms[3] += tp_now() - t3; g_tp.n[3]++;
             pos++;
         }
 
@@ -2201,7 +2216,34 @@ public:
 private:
     // checked by the converter
     static constexpr int   n_cb        = 12;
-    static constexpr int   schedule[]  = { 4, 4, 4 }; // codebooks revealed per depthformer pass
+    // codebooks revealed per depthformer pass: 2 passes {6,6} by default (listened against {4,4,4}: no audible
+    // difference, one pass less per frame), 3 passes {4,4,4} with set_passes(3), the model's own schedule.
+    // LFM3A_MASKGIT_SCHEDULE="a,b,.." (sum 12) overrides both.
+    std::vector<int> schedule = { 6, 6 };
+    std::vector<int> schedule_env() const {
+        std::vector<int> v;
+        if (const char * e = getenv("LFM3A_MASKGIT_SCHEDULE")) {
+            for (const char * p = e; *p;) {
+                v.push_back(atoi(p));
+                while (*p && *p != ',') p++;
+                if (*p == ',') p++;
+            }
+            int sum = 0;
+            for (int x : v) sum += x;
+            if (sum != n_cb) v.clear();
+        }
+        return v;
+    }
+    void set_passes(int32_t n) override {
+        const std::vector<int> env = schedule_env();
+        if (!env.empty()) {
+            schedule = env;
+        } else if (n == 3) {
+            schedule = { 4, 4, 4 };
+        } else {
+            schedule = { 6, 6 };
+        }
+    }
 
     // a random order of the codebooks, revealed by the schedule; fb is the feedback embedding of the codes.
     // at the end of audio every code is the end code, its feedback embedding is only built when continuing
@@ -2221,23 +2263,32 @@ private:
         mtmd_gen_out out{};
 
         int k = 0;
+        size_t n_vocab = 0;
         for (int n_pick : schedule) {
-            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0 || out.n_feats == 0 || out.n_feats % n_cb != 0) {
+            // only the codebooks sampled by this pass get logits
+            inp.sel   = order.data() + k;
+            inp.n_sel = (size_t) n_pick;
+            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0 || out.n_feats == 0 || out.n_feats % (size_t) n_pick != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: depthformer pass failed\n");
                 return false;
             }
-            const size_t n_vocab = out.n_feats / n_cb;
+            n_vocab = out.n_feats / (size_t) n_pick;
             logits.assign(out.feats, out.feats + out.n_feats);
             for (int j = 0; j < n_pick; j++, k++) {
                 const int i = order[(size_t) k];
-                float * l = logits.data() + (size_t) i * n_vocab;
+                float * l = logits.data() + (size_t) j * n_vocab;
                 apply_rep_penalty(l, n_vocab, i);
                 codes[(size_t) i] = sample(l, n_vocab);
             }
         }
+        inp.sel   = nullptr;
+        inp.n_sel = 0;
 
+        if (const char * cf = getenv("TTSPROF_CODES")) { // TTSPROF: dump the codes of every frame
+            if (FILE * f = fopen(cf, "a")) { for (int32_t c : codes) fprintf(f, "%d ", c); fprintf(f, "\n"); fclose(f); }
+        }
         // the last code of every codebook ends the audio
-        const int32_t eos = (int32_t) (logits.size() / n_cb) - 1;
+        const int32_t eos = (int32_t) n_vocab - 1;
         *is_eos = std::find(codes.begin(), codes.end(), eos) != codes.end();
         if (*is_eos) {
             codes.assign(n_cb, eos);
@@ -6613,6 +6664,12 @@ int32_t mtmd_helper_gen_audio_get_output(mtmd_helper_gen_audio * ctx, int32_t * 
         return 1;
     }
     return ctx->pipeline->get_output(out_sample_rate, out_data, out_data_len, out_n_samples);
+}
+
+void mtmd_helper_gen_audio_set_passes(mtmd_helper_gen_audio * ctx, int32_t n) {
+    if (ctx && ctx->pipeline) {
+        ctx->pipeline->set_passes(n);
+    }
 }
 
 void mtmd_helper_gen_audio_set_codec_threads(mtmd_helper_gen_audio * ctx, int32_t n) {

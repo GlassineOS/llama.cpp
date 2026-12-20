@@ -30,9 +30,13 @@ std::vector<c2w_state_slot> list_lfm3a_gen_state_slots(const mtmd_hparams & hpar
 
 // pre-norm LFM block, with the LFM3 sandwich norms when the layer has them
 ggml_tensor * mtmd_graph_lfm3a_gen::build_lfm_layer(ggml_tensor * inpL, const mtmd_layer & layer, float eps, int il,
-                                                    const std::function<ggml_tensor *(ggml_tensor *)> & op) {
+                                                    const std::function<ggml_tensor *(ggml_tensor *)> & op, ggml_tensor * sel) {
     ggml_tensor * cur = build_norm(inpL, layer.ln_1_w, nullptr, NORM_TYPE_RMS, eps, il);
     cur = op(cur);
+    if (sel) {
+        // the op returned the rows of sel only
+        inpL = ggml_get_rows(ctx0, inpL, sel);
+    }
     if (layer.attn_post_norm_w) {
         cur = build_norm(cur, layer.attn_post_norm_w, nullptr, NORM_TYPE_RMS, eps, il);
     }
@@ -50,20 +54,23 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_lfm_layer(ggml_tensor * inpL, const mt
 ggml_tensor * mtmd_graph_lfm3a_gen::build_lfm_attn(ggml_tensor * cur, const mtmd_layer & layer, int n_head, int n_head_kv,
                                                    float eps, float rope_theta, int il, ggml_tensor * inp_pos,
                                                    ggml_tensor * kq_mask, ggml_tensor * k_cache, ggml_tensor * v_cache,
-                                                   ggml_tensor ** k_all, ggml_tensor ** v_all) {
-    const int64_t n_pos   = cur->ne[1];
+                                                   ggml_tensor ** k_all, ggml_tensor ** v_all, ggml_tensor * sel) {
+    // sel: only the queries (and the rest of the block) of these rows are wanted, keys and values still cover every row
+    const int64_t n_pos   = sel ? sel->ne[0] : cur->ne[1];
+    const int64_t n_pos_kv = cur->ne[1];
     const int64_t head_dim = layer.q_norm->ne[0];
+    ggml_tensor * cur_q = sel ? ggml_get_rows(ctx0, cur, sel) : cur;
 
-    ggml_tensor * Qcur = ggml_reshape_3d(ctx0, build_mm(layer.q_w, cur), head_dim, n_head,    n_pos);
-    ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_mm(layer.k_w, cur), head_dim, n_head_kv, n_pos);
+    ggml_tensor * Qcur = ggml_reshape_3d(ctx0, build_mm(layer.q_w, cur_q), head_dim, n_head,    n_pos);
+    ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_mm(layer.k_w, cur), head_dim, n_head_kv, n_pos_kv);
     ggml_tensor * Vcur = build_mm(layer.v_w, cur);
 
     Qcur = build_norm(Qcur, layer.q_norm, nullptr, NORM_TYPE_RMS, eps, il);
     Kcur = build_norm(Kcur, layer.k_norm, nullptr, NORM_TYPE_RMS, eps, il);
-    Qcur = ggml_rope_ext(ctx0, Qcur, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    Qcur = ggml_rope_ext(ctx0, Qcur, sel ? sel : inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
     Kcur = ggml_rope_ext(ctx0, Kcur, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-    ggml_tensor * k = ggml_reshape_2d(ctx0, Kcur, head_dim * n_head_kv, n_pos);
+    ggml_tensor * k = ggml_reshape_2d(ctx0, Kcur, head_dim * n_head_kv, n_pos_kv);
     ggml_tensor * v = Vcur;
     if (k_cache) {
         k = ggml_concat(ctx0, k_cache, k, 1);
@@ -81,7 +88,7 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_lfm_attn(ggml_tensor * cur, const mtmd
         ggml_reshape_3d(ctx0, v, head_dim, n_head_kv, n_kv),
         kq_mask, 1.0f / sqrtf((float) head_dim), il);
     if (layer.attn_gate_w) {
-        ggml_tensor * gate = ggml_sigmoid(ctx0, build_mm(layer.attn_gate_w, cur));
+        ggml_tensor * gate = ggml_sigmoid(ctx0, build_mm(layer.attn_gate_w, cur_q));
         attn = ggml_mul(ctx0, ggml_reshape_3d(ctx0, attn, head_dim, n_head, n_pos), ggml_reshape_3d(ctx0, gate, 1, n_head, n_pos));
         attn = build_mm(layer.o_w, ggml_reshape_2d(ctx0, attn, head_dim * n_head, n_pos));
     }
@@ -120,19 +127,39 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_gen_code() {
     ggml_set_name(inp_codes, "inp_codes");
     ggml_set_input(inp_codes);
 
+    // the codebooks whose logits the caller samples after this pass
+    ggml_tensor * inp_sel = nullptr;
+    if (n_sel > 0 && !all_known) {
+        inp_sel = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_sel);
+        ggml_set_name(inp_sel, "inp_sel");
+        ggml_set_input(inp_sel);
+    }
+
     // feedback embedding for the backbone
     ggml_tensor * out_embd_w = ggml_reshape_3d(ctx0, model.gen_code_out_embd_w, n_mmproj_embd, n_vocab, n_cb);
-    ggml_tensor * fb = ggml_get_rows(ctx0, out_embd_w, inp_codes); // [n_mmproj_embd, 1, n_cb]
-    fb = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, fb, n_mmproj_embd, n_cb))));
-    fb = ggml_reshape_2d(ctx0, fb, n_mmproj_embd, 1);
-    cb(fb, "gen_embd", -1);
+    ggml_tensor * fb = nullptr;
+    if (all_known || !inp_sel) {
+        fb = ggml_get_rows(ctx0, out_embd_w, inp_codes); // [n_mmproj_embd, 1, n_cb]
+        fb = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, fb, n_mmproj_embd, n_cb))));
+        fb = ggml_reshape_2d(ctx0, fb, n_mmproj_embd, 1);
+        cb(fb, "gen_embd", -1);
+    }
     if (all_known) {
         return fb;
     }
 
-    ggml_tensor * h_state = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_mmproj_embd);
-    ggml_set_name(h_state, "inp_raw");
-    ggml_set_input(h_state);
+    ggml_tensor * proj = nullptr;
+    if (proj_input) {
+        proj = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_cb);
+        ggml_set_name(proj, "inp_proj");
+        ggml_set_input(proj);
+    }
+    ggml_tensor * h_state = nullptr;
+    if (!proj_input) {
+        h_state = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_mmproj_embd);
+        ggml_set_name(h_state, "inp_raw");
+        ggml_set_input(h_state);
+    }
 
     // 1 for a revealed codebook, 0 for a masked one
     ggml_tensor * inp_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_cb);
@@ -140,8 +167,11 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_gen_code() {
     ggml_set_input(inp_mask);
 
     // one position per codebook: projected hidden state + token embedding or the mask embedding
-    ggml_tensor * cur = ggml_add(ctx0, build_mm(model.gen_code_proj_in_w, h_state), model.gen_code_proj_in_b);
-    cur = ggml_reshape_2d(ctx0, cur, n_embd, n_cb);
+    ggml_tensor * cur = proj;
+    if (!proj_input) {
+        cur = ggml_add(ctx0, build_mm(model.gen_code_proj_in_w, h_state), model.gen_code_proj_in_b);
+        cur = ggml_reshape_2d(ctx0, cur, n_embd, n_cb);
+    }
 
     // get_rows on embd_w itself, not on a flat view: a backend can store embd_w in its own layout for the mul_mat below
     ggml_tensor * tok = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, embd_w, inp_codes), n_embd, n_cb);
@@ -154,13 +184,27 @@ ggml_tensor * mtmd_graph_lfm3a_gen::build_gen_code() {
     ggml_tensor * inp_pos = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) n_cb, 1.0f), GGML_TYPE_I32);
     for (int il = 0; il < n_layer; il++) {
         const auto & layer = model.layers[il];
+        // the last block only has to produce the codebooks that are sampled
+        ggml_tensor * sel = inp_sel && il == n_layer - 1 ? inp_sel : nullptr;
         cur = build_lfm_layer(cur, layer, eps, il, [&](ggml_tensor * x) {
             return build_lfm_attn(x, layer, hparams.n_head, hparams.n_head_kv, eps, hparams.rope_theta, il, inp_pos,
-                                  nullptr, nullptr, nullptr, nullptr, nullptr);
-        });
+                                  nullptr, nullptr, nullptr, nullptr, nullptr, sel);
+        }, sel);
     }
 
     cur = build_norm(cur, model.gen_code_norm_w, nullptr, NORM_TYPE_RMS, eps, -1);
+    if (inp_sel) {
+        // cur holds the n_sel rows of the sampled codebooks, each with its own head norm
+        ggml_tensor * head_norm = ggml_get_rows(ctx0, model.gen_code_head_norm_w, inp_sel);
+        cur = build_norm(cur, head_norm, nullptr, NORM_TYPE_RMS, eps, -1);
+        ggml_tensor * ids = ggml_reshape_2d(ctx0, inp_sel, 1, n_sel);
+        ggml_tensor * logits = ggml_mul_mat_id(ctx0, embd_w, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_sel), ids); // [n_vocab, 1, n_sel]
+        logits = ggml_reshape_2d(ctx0, logits, n_vocab, n_sel);
+        ggml_set_name(logits, "out_feats");
+        ggml_set_output(logits);
+        ggml_build_forward_expand(gf, logits);
+        return logits;
+    }
     cur = build_norm(cur, model.gen_code_head_norm_w, nullptr, NORM_TYPE_RMS, eps, -1); // per codebook
     ggml_tensor * logits = ggml_mul_mat(ctx0, embd_w, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_cb)); // [n_vocab, 1, n_cb]
     logits = ggml_reshape_2d(ctx0, logits, n_vocab, n_cb);

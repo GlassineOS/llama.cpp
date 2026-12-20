@@ -23,6 +23,27 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include <chrono>
+// TTSPROF: gen_code stage timers
+static double tpc_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+struct tpc_acc {
+    double build = 0, reserve = 0, setin = 0, comp = 0; int n = 0, nres = 0;
+    ~tpc_acc() { if (n) fprintf(stderr, "TTSPROF gen_code passes %d: build+alloc %.2f ms (reserve %.2f ms x %d) | inputs %.2f ms | compute %.2f ms (per pass)\n", n, build / n, reserve / n, nres, setin / n, comp / n); }
+};
+static tpc_acc g_tpc;
+// TTSPROF_OPS=1: per-op times of every graph (splits the graph per node, so only for relative numbers)
+struct tpo_acc {
+    std::map<std::string, std::pair<double, int>> m; double t0 = 0;
+    ~tpo_acc() { std::vector<std::pair<double, std::string>> v; double tot = 0; for (auto & kv : m) { v.push_back({kv.second.first, kv.first + " x" + std::to_string(kv.second.second)}); tot += kv.second.first; }
+        std::sort(v.rbegin(), v.rend()); for (size_t i = 0; i < v.size() && i < 25; i++) fprintf(stderr, "TTSPROF_OPS %8.1f ms %s\n", v[i].first, v[i].second.c_str()); if (tot > 0) fprintf(stderr, "TTSPROF_OPS total %.1f ms\n", tot); }
+};
+static tpo_acc g_tpo;
+static bool tpo_cb(struct ggml_tensor * t, bool ask, void *) {
+    if (ask) { g_tpo.t0 = tpc_now(); return true; }
+    char b[160]; snprintf(b, sizeof b, "%s %s [%lld,%lld,%lld] w=%s", ggml_op_name(t->op), t->src[0] && t->src[0]->type == GGML_TYPE_Q4_0 ? "q4" : "", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], t->src[0] ? t->src[0]->name : "");
+    auto & e = g_tpo.m[b]; e.first += tpc_now() - g_tpo.t0; e.second++;
+    return true;
+}
 
 // ggml_backend_cpu_set_n_threads(backend_cpu, n_threads);
 static void mtmd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_threads) {
@@ -34,6 +55,45 @@ static void mtmd_backend_cpu_set_n_threads(ggml_backend_t backend_cpu, int n_thr
             ggml_backend_set_n_threads_fn(backend_cpu, n_threads);
         }
     }
+}
+
+// the depthformer passes are small matmuls (12 rows): fewer threads can win when the sync dominates, e.g. on big.LITTLE
+static int lfm3a_gen_threads(int n_threads) {
+    static const int n_env = getenv("LFM3A_MASKGIT_THREADS") ? atoi(getenv("LFM3A_MASKGIT_THREADS")) : 0;
+    return n_env > 0 ? n_env : n_threads;
+}
+
+// the input projection of the lfm3a depthformer on its own graph and allocator: it must not change the signature of the pass graphs
+bool mtmd_subcontext::lfm3a_get_proj(const float * h, int n_threads) {
+    const ggml_tensor * w = model.gen_code_proj_in_w;
+    const ggml_tensor * b = model.gen_code_proj_in_b;
+    const size_t n_in = (size_t) w->ne[0];
+    if (!lfm3a_proj_h.empty() && memcmp(lfm3a_proj_h.data(), h, n_in * sizeof(float)) == 0) {
+        return true;
+    }
+    if (!lfm3a_proj_galloc) {
+        lfm3a_proj_galloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backends.backend_cpu)), [](void * p) { ggml_gallocr_free((ggml_gallocr_t) p); });
+    }
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_tensor * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, (int64_t) n_in);
+    ggml_set_input(x);
+    ggml_tensor * y = ggml_add(ctx.get(), ggml_mul_mat(ctx.get(), const_cast<ggml_tensor *>(w), x), const_cast<ggml_tensor *>(b));
+    ggml_set_output(y);
+    ggml_cgraph * g = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(g, y);
+    if (!ggml_gallocr_alloc_graph((ggml_gallocr_t) lfm3a_proj_galloc.get(), g)) {
+        return false;
+    }
+    ggml_backend_tensor_set(x, h, 0, n_in * sizeof(float));
+    mtmd_backend_cpu_set_n_threads(backends.backend_cpu, lfm3a_gen_threads(n_threads));
+    if (ggml_backend_graph_compute(backends.backend_cpu, g) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    lfm3a_proj_out.resize(ggml_nelements(y));
+    ggml_backend_tensor_get(y, lfm3a_proj_out.data(), 0, ggml_nbytes(y));
+    lfm3a_proj_h.assign(h, h + n_in);
+    return true;
 }
 
 static std::shared_ptr<ggml_threadpool> mtmd_threadpool_init(int n_threads) {
@@ -109,7 +169,9 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
         }
     }, this);
-    if (cb_eval != nullptr) {
+    if (getenv("TTSPROF_OPS")) {
+        ggml_backend_sched_set_eval_callback(sched.get(), tpo_cb, nullptr);
+    } else if (cb_eval != nullptr) {
         ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
     }
 }
@@ -1183,12 +1245,19 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     // the last node is the embedding tensor, code2wav has no out_embd
     // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
     ggml_tensor * embeddings = nullptr;
+    const bool tpc_on = model.proj_type == PROJECTOR_TYPE_LFM3A_GEN && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE && !(params->codes && std::all_of(params->codes->begin(), params->codes->end(), [](int32_t c) { return c >= 0; }));
+    if (tpc_on && !params->sel.empty() && backends.backend == backends.backend_cpu && !getenv("LFM3A_NO_PROJ_CACHE") &&
+        imgs.entries[0].get_ro_buf().size() == (size_t) model.gen_code_proj_in_w->ne[0]) {
+        params->lfm3a_proj_input = lfm3a_get_proj(imgs.entries[0].get_ro_buf().data(), params->n_threads);
+    }
+    const double tpc_t0 = tpc_now();
     ggml_backend_sched_reset(backends.sched.get());
     ggml_cgraph * gf = backends.alloc_graph([&]() {
         ggml_cgraph * g = mtmd_get_graph_builder(this, imgs, params)->build();
         embeddings = params->out_embd ? ggml_graph_node(g, -1) : nullptr;
         return g;
     });
+    const double tpc_t1 = tpc_now();
     if (!gf) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
@@ -2536,6 +2605,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     if (ggml_graph_get_tensor(gf, "inp_mask") != nullptr) {
                         set_input_f32("inp_mask", mask);
                     }
+                    if (params->lfm3a_proj_input) {
+                        set_input_f32("inp_proj", lfm3a_proj_out);
+                    }
+                    if (ggml_graph_get_tensor(gf, "inp_sel") != nullptr) {
+                        std::vector<int32_t> sel = params->sel;
+                        set_input_i32("inp_sel", sel);
+                    }
                 }
             } break;
         case PROJECTOR_TYPE_DRAMA3_GEN:
@@ -3183,9 +3259,15 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
             GGML_ABORT("Unknown projector type");
     }
 
-    mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
+    int n_threads_run = params->n_threads;
+    if (model.proj_type == PROJECTOR_TYPE_LFM3A_GEN && params->gen_process == MTMD_SUBCTX_GEN_PROCESS_GEN_CODE) {
+        n_threads_run = lfm3a_gen_threads(n_threads_run);
+    }
+    mtmd_backend_cpu_set_n_threads(backends.backend_cpu, n_threads_run);
 
+    const double tpc_t2 = tpc_now();
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    if (tpc_on) { const double t3 = tpc_now(); g_tpc.n++; g_tpc.build += tpc_t1 - tpc_t0; g_tpc.setin += tpc_t2 - tpc_t1; g_tpc.comp += t3 - tpc_t2; }
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;

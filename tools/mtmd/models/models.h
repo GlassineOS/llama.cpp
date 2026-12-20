@@ -1081,8 +1081,8 @@ struct mtmd_graph_soprano : mtmd_graph {
 // GEN_WAV  = liquid-codec decoder, a window of frames -> polar STFT frames
 //
 struct mtmd_graph_lfm3a_gen : mtmd_graph {
-    mtmd_graph_lfm3a_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, bool all_known, int n_frames)
-        : mtmd_graph(ctx, img), gen_process(gen_process), all_known(all_known), n_frames(n_frames) {}
+    mtmd_graph_lfm3a_gen(mtmd_subcontext * ctx, const mtmd_image_f32 & img, mtmd_subctx_gen_process gen_process, bool all_known, int n_frames, int n_sel = 0, bool proj_input = false)
+        : mtmd_graph(ctx, img), gen_process(gen_process), all_known(all_known), n_frames(n_frames), n_sel(n_sel), proj_input(proj_input) {}
     ggml_cgraph * build() override;
 
     // GEN_WAV: frames per graph, a longer input is decoded in pieces
@@ -1091,16 +1091,18 @@ struct mtmd_graph_lfm3a_gen : mtmd_graph {
     mtmd_subctx_gen_process gen_process;
     bool all_known; // GEN_CODE only
     int  n_frames;  // GEN_WAV only
+    int  n_sel;     // GEN_CODE: codebooks whose logits are wanted, 0 = all
+    bool proj_input; // GEN_CODE: the projection of the hidden state is an input
 
     ggml_tensor * build_gen_code();
     ggml_tensor * build_gen_wav();
 
     ggml_tensor * build_lfm_layer(ggml_tensor * inpL, const mtmd_layer & layer, float eps, int il,
-                                  const std::function<ggml_tensor *(ggml_tensor *)> & op);
+                                  const std::function<ggml_tensor *(ggml_tensor *)> & op, ggml_tensor * sel = nullptr);
     ggml_tensor * build_lfm_attn(ggml_tensor * cur, const mtmd_layer & layer, int n_head, int n_head_kv,
                                  float eps, float rope_theta, int il, ggml_tensor * inp_pos,
                                  ggml_tensor * kq_mask, ggml_tensor * k_cache, ggml_tensor * v_cache,
-                                 ggml_tensor ** k_all, ggml_tensor ** v_all);
+                                 ggml_tensor ** k_all, ggml_tensor ** v_all, ggml_tensor * sel = nullptr);
     ggml_tensor * build_lfm_conv(ggml_tensor * cur, const mtmd_layer & layer, int il,
                                  ggml_tensor * conv_state, ggml_tensor ** conv_state_out);
 };
