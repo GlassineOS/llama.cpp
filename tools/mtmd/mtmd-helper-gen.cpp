@@ -130,6 +130,8 @@ public:
     virtual int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) = 0;
     // forces any buffered codes through code2wav now, regardless of window_frames
     virtual int32_t flush() = 0;
+    // threads of the codec thread of the pipelines that have one, <= 0: decoded in the calling thread
+    virtual void set_codec_threads(int32_t) {}
     // continuing a sequence (inp->n_past > 0) with the model's own text/audio switching
     virtual bool supports_continue() const { return false; }
     // mtmd_helper_gen_audio_inp::speed and loudness other than the defaults
@@ -2301,8 +2303,31 @@ private:
         return (int32_t) n_vocab - 1;
     }
 
-    // n_codes == 0 flushes the ISTFT tail; queued for the codec thread, which decodes the jobs in order
+    void set_codec_threads(int32_t n) override {
+        drain_codec();
+        codec_threads = n;
+    }
+
+    // n_codes == 0 flushes the ISTFT tail; with codec_threads > 0 queued for the codec thread, which
+    // decodes the jobs in order, otherwise decoded here
     bool decode_wav(const int32_t * codes, size_t n_codes) {
+        if (codec_threads <= 0) {
+            mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+            inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+            inp.codes      = const_cast<int32_t *>(codes);
+            inp.n_codes    = n_codes;
+            mtmd_gen_out out{};
+            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(codec_mu);
+                audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+            }
+            pending_tail = n_codes > 0;
+            return true;
+        }
         {
             std::lock_guard<std::mutex> lock(codec_mu);
             if (!codec_thread.joinable()) {
@@ -2332,6 +2357,7 @@ private:
             inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
             inp.codes      = codes.empty() ? nullptr : const_cast<int32_t *>(codes.data());
             inp.n_codes    = codes.size();
+            inp.n_threads  = codec_threads;
             mtmd_gen_out out{};
             const bool ok = !codec_failed && mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) == 0;
 
@@ -2424,6 +2450,7 @@ private:
     bool pending_tail = false; // the ISTFT holds back the overlap of the last frame
     // the codec thread: GEN_WAV of a frame overlaps the backbone decode of the next one; the PCM of every
     // frame is the same as with a serial decode, the jobs run in order
+    int32_t                             codec_threads = 0; // 0: no thread, the codec runs in the caller
     std::thread                         codec_thread;
     std::mutex                          codec_mu;
     std::condition_variable             codec_cv;   // a job was queued, or quit
@@ -6586,6 +6613,12 @@ int32_t mtmd_helper_gen_audio_get_output(mtmd_helper_gen_audio * ctx, int32_t * 
         return 1;
     }
     return ctx->pipeline->get_output(out_sample_rate, out_data, out_data_len, out_n_samples);
+}
+
+void mtmd_helper_gen_audio_set_codec_threads(mtmd_helper_gen_audio * ctx, int32_t n) {
+    if (ctx && ctx->pipeline) {
+        ctx->pipeline->set_codec_threads(n);
+    }
 }
 
 int32_t mtmd_helper_gen_audio_flush(mtmd_helper_gen_audio * ctx) {

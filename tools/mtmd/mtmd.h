@@ -563,6 +563,10 @@ struct mtmd_gen_inp {
     // minimax_music3 GEN_CODE: feats holds the backbone hidden rows, cond then uncond with guidance
     // classifier-free guidance scale, <= 0 = model default (minimax_music3 residual codes: 1.5, voxcpm2 GEN_CODE: 2.0)
     float cfg_scale;
+
+    // lfm3a GEN_WAV: threads of the codec graph, <= 0 = the context's (the codec can run next to a
+    // backbone decode on a few spare cores: it must not take more threads than the cores that are free)
+    int32_t n_threads;
 };
 
 struct mtmd_gen_out {

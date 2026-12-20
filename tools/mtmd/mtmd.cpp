@@ -3711,7 +3711,7 @@ static int32_t mtmd_gen_wav_lfm3a(mtmd_context * ctx, mtmd_gen_state * state, co
 
         mtmd_subctx_encode_params params;
         params.imgs        = &batch;
-        params.n_threads   = ctx->n_threads;
+        params.n_threads   = inp->n_threads > 0 ? std::min(inp->n_threads, ctx->n_threads) : ctx->n_threads;
         params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
         params.codes       = &in_codes;
         params.out_feats   = &feats;
