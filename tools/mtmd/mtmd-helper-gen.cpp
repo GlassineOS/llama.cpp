@@ -6,7 +6,12 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -125,6 +130,10 @@ public:
     virtual int32_t get_output(int32_t * out_sample_rate, const char ** out_data, size_t * out_data_len, int64_t * out_n_samples) = 0;
     // forces any buffered codes through code2wav now, regardless of window_frames
     virtual int32_t flush() = 0;
+    // threads of the codec thread of the pipelines that have one, <= 0: decoded in the calling thread
+    virtual void set_codec_threads(int32_t) {}
+    // depthformer passes per frame of the pipelines that have them (lfm3a: 2 or 3), <= 0: the default
+    virtual void set_passes(int32_t) {}
     // continuing a sequence (inp->n_past > 0) with the model's own text/audio switching
     virtual bool supports_continue() const { return false; }
     // mtmd_helper_gen_audio_inp::speed and loudness other than the defaults
@@ -1926,11 +1935,22 @@ private:
 
 // LFM3-Audio TTS, see generate() in the reference: each step samples a frame of codes by MaskGIT
 // and feeds its embedding back, the end-of-audio code stops
+#include <chrono>
+#include <ctime>
+static double tp_now(){ if (getenv("TTSPROF_CPU")) { timespec ts; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts); return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6; } return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+struct tp_acc{double ms[4]={0,0,0,0};int n[4]={0,0,0,0};~tp_acc(){fprintf(stderr,"TTSPROF text_decode %.1f ms x %d | sample_frame %.1f ms x %d | decode_wav %.1f ms x %d | frame_decode %.1f ms x %d\n",n[0]?ms[0]/n[0]:0,n[0],n[1]?ms[1]/n[1]:0,n[1],n[2]?ms[2]/n[2]:0,n[2],n[3]?ms[3]/n[3]:0,n[3]);}};
+static tp_acc g_tp;
 class lfm3a_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
 public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
 
+    ~lfm3a_gen_audio_pipeline() override {
+        stop_codec();
+    }
+
     void reset() override {
+        drain_codec();
+        codec_failed = false;
         seq_id = 0;
         pos = 0;
         continuing = false;
@@ -1946,6 +1966,7 @@ public:
         pcm_sent = 0;
         wav_header_sent = false;
         audio_pcm.clear();
+        out_pcm.clear();
         h_state_buf.clear();
         out_buf.clear();
     }
@@ -2041,6 +2062,10 @@ public:
 
     // one generate() step: a text token from the caller or an audio frame from the hidden state
     int32_t step_gen(llama_token sampled, const float * h_state_in, const float ** h_state_out, bool * out_stop) override {
+        if (codec_failed) {
+            LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
+            return 1;
+        }
         const bool interleaving = mode == MODE_MIXED;
         if (next_is_text()) {
             // <|im_end|> ends the response in any text slot, <|text_end|> outside an interleaved block too
@@ -2063,16 +2088,20 @@ public:
                 text_done = true;
                 speaking  = true;
             }
+            double t0 = tp_now();
             if (!decode(sampled)) {
                 return 1;
             }
+            g_tp.ms[0] += tp_now() - t0; g_tp.n[0]++;
         } else {
             std::vector<int32_t> codes;
             const float * fb = nullptr;
             bool is_eos = false;
+            double t1 = tp_now();
             if (!sample_frame(h_state_in, codes, &fb, &is_eos)) {
                 return 1;
             }
+            g_tp.ms[1] += tp_now() - t1; g_tp.n[1]++;
             if (is_eos) {
                 if (!continuing) {
                     // TTS: the end of audio ends the generation
@@ -2080,24 +2109,30 @@ public:
                     *h_state_out = nullptr;
                     return 0;
                 }
-                // the segment ends, the codec tail goes out and the response continues in text
+                // the segment ends, the codec tail goes out (and the codec state is reset: wait for it
+                // before the next audio frame samples) and the response continues in text
                 if (flush() != 0) {
                     return 1;
                 }
                 mode = MODE_TEXT;
             } else {
                 hist.insert(hist.end(), codes.begin(), codes.end());
+                // the codec runs on its own thread while the backbone decodes the next step
+                double t2 = tp_now();
                 if (!decode_wav(codes.data(), codes.size())) {
                     return 1;
                 }
+                g_tp.ms[2] += tp_now() - t2; g_tp.n[2]++;
             }
             decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
             batch_embd.set_position_normal(pos, seq_id);
             batch_embd.logits[0] = 1;
+            double t3 = tp_now();
             if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
                 return 1;
             }
+            g_tp.ms[3] += tp_now() - t3; g_tp.n[3]++;
             pos++;
         }
 
@@ -2138,15 +2173,20 @@ public:
             return 0;
         }
 
-        // streaming: only the audio produced since the previous call, every frame is decoded as it is sampled
-        const size_t n_new = audio_pcm.size() - pcm_sent;
+        // streaming: only the audio the codec thread has finished since the previous call (the frames
+        // still in the queue come with a later call or with flush()); a copy, the codec keeps appending
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            out_pcm.assign(audio_pcm.begin() + (std::ptrdiff_t) pcm_sent, audio_pcm.end());
+            pcm_sent = audio_pcm.size();
+        }
+        const size_t n_new = out_pcm.size();
         if (out_n_samples) {
             *out_n_samples = (int64_t) n_new;
         }
         if (out_type == MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM) {
-            *out_data     = (const char *) (audio_pcm.data() + pcm_sent);
+            *out_data     = (const char *) out_pcm.data();
             *out_data_len = n_new * sizeof(float);
-            pcm_sent = audio_pcm.size();
             return 0;
         }
         out_buf.clear();
@@ -2154,14 +2194,14 @@ public:
             write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
-        pcm_sent = audio_pcm.size();
+        append_wav16_pcm(out_buf, out_pcm.data(), n_new);
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
         return 0;
     }
 
     // the ISTFT holds back the overlap of the last frame
+    // (queued behind the frames of the codec thread, and waits for all of them)
     int32_t flush() override {
         if (pending_tail) {
             if (!decode_wav(nullptr, 0)) {
@@ -2169,13 +2209,41 @@ public:
             }
             pending_tail = false;
         }
-        return 0;
+        drain_codec();
+        return codec_failed ? 1 : 0;
     }
 
 private:
     // checked by the converter
     static constexpr int   n_cb        = 12;
-    static constexpr int   schedule[]  = { 4, 4, 4 }; // codebooks revealed per depthformer pass
+    // codebooks revealed per depthformer pass: 2 passes {6,6} by default (listened against {4,4,4}: no audible
+    // difference, one pass less per frame), 3 passes {4,4,4} with set_passes(3), the model's own schedule.
+    // LFM3A_MASKGIT_SCHEDULE="a,b,.." (sum 12) overrides both.
+    std::vector<int> schedule = { 6, 6 };
+    std::vector<int> schedule_env() const {
+        std::vector<int> v;
+        if (const char * e = getenv("LFM3A_MASKGIT_SCHEDULE")) {
+            for (const char * p = e; *p;) {
+                v.push_back(atoi(p));
+                while (*p && *p != ',') p++;
+                if (*p == ',') p++;
+            }
+            int sum = 0;
+            for (int x : v) sum += x;
+            if (sum != n_cb) v.clear();
+        }
+        return v;
+    }
+    void set_passes(int32_t n) override {
+        const std::vector<int> env = schedule_env();
+        if (!env.empty()) {
+            schedule = env;
+        } else if (n == 3) {
+            schedule = { 4, 4, 4 };
+        } else {
+            schedule = { 6, 6 };
+        }
+    }
 
     // a random order of the codebooks, revealed by the schedule; fb is the feedback embedding of the codes.
     // at the end of audio every code is the end code, its feedback embedding is only built when continuing
@@ -2195,23 +2263,32 @@ private:
         mtmd_gen_out out{};
 
         int k = 0;
+        size_t n_vocab = 0;
         for (int n_pick : schedule) {
-            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0 || out.n_feats == 0 || out.n_feats % n_cb != 0) {
+            // only the codebooks sampled by this pass get logits
+            inp.sel   = order.data() + k;
+            inp.n_sel = (size_t) n_pick;
+            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0 || out.n_feats == 0 || out.n_feats % (size_t) n_pick != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: depthformer pass failed\n");
                 return false;
             }
-            const size_t n_vocab = out.n_feats / n_cb;
+            n_vocab = out.n_feats / (size_t) n_pick;
             logits.assign(out.feats, out.feats + out.n_feats);
             for (int j = 0; j < n_pick; j++, k++) {
                 const int i = order[(size_t) k];
-                float * l = logits.data() + (size_t) i * n_vocab;
+                float * l = logits.data() + (size_t) j * n_vocab;
                 apply_rep_penalty(l, n_vocab, i);
                 codes[(size_t) i] = sample(l, n_vocab);
             }
         }
+        inp.sel   = nullptr;
+        inp.n_sel = 0;
 
+        if (const char * cf = getenv("TTSPROF_CODES")) { // TTSPROF: dump the codes of every frame
+            if (FILE * f = fopen(cf, "a")) { for (int32_t c : codes) fprintf(f, "%d ", c); fprintf(f, "\n"); fclose(f); }
+        }
         // the last code of every codebook ends the audio
-        const int32_t eos = (int32_t) (logits.size() / n_cb) - 1;
+        const int32_t eos = (int32_t) n_vocab - 1;
         *is_eos = std::find(codes.begin(), codes.end(), eos) != codes.end();
         if (*is_eos) {
             codes.assign(n_cb, eos);
@@ -2277,20 +2354,90 @@ private:
         return (int32_t) n_vocab - 1;
     }
 
-    // n_codes == 0 flushes the ISTFT tail
+    void set_codec_threads(int32_t n) override {
+        drain_codec();
+        codec_threads = n;
+    }
+
+    // n_codes == 0 flushes the ISTFT tail; with codec_threads > 0 queued for the codec thread, which
+    // decodes the jobs in order, otherwise decoded here
     bool decode_wav(const int32_t * codes, size_t n_codes) {
-        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
-        inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
-        inp.codes      = const_cast<int32_t *>(codes);
-        inp.n_codes    = n_codes;
-        mtmd_gen_out out{};
-        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
-            LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
-            return false;
+        if (codec_threads <= 0) {
+            mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+            inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+            inp.codes      = const_cast<int32_t *>(codes);
+            inp.n_codes    = n_codes;
+            mtmd_gen_out out{};
+            if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(codec_mu);
+                audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+            }
+            pending_tail = n_codes > 0;
+            return true;
         }
-        audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            if (!codec_thread.joinable()) {
+                codec_quit   = false;
+                codec_thread = std::thread([this]() { codec_loop(); });
+            }
+            codec_jobs.emplace_back(codes, codes + n_codes);
+        }
+        codec_cv.notify_one();
         pending_tail = n_codes > 0;
         return true;
+    }
+
+    void codec_loop() {
+        std::unique_lock<std::mutex> lock(codec_mu);
+        for (;;) {
+            codec_cv.wait(lock, [this]() { return codec_quit || !codec_jobs.empty(); });
+            if (codec_jobs.empty()) {
+                return; // quit, nothing left
+            }
+            const std::vector<int32_t> codes = std::move(codec_jobs.front());
+            codec_jobs.pop_front();
+            codec_busy = true;
+            lock.unlock();
+
+            mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+            inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+            inp.codes      = codes.empty() ? nullptr : const_cast<int32_t *>(codes.data());
+            inp.n_codes    = codes.size();
+            inp.n_threads  = codec_threads;
+            mtmd_gen_out out{};
+            const bool ok = !codec_failed && mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) == 0;
+
+            lock.lock();
+            if (ok) {
+                audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+            } else {
+                codec_failed = true;
+            }
+            codec_busy = false;
+            codec_done.notify_all();
+        }
+    }
+
+    // waits until every queued job is decoded
+    void drain_codec() {
+        std::unique_lock<std::mutex> lock(codec_mu);
+        codec_done.wait(lock, [this]() { return codec_jobs.empty() && !codec_busy; });
+    }
+
+    void stop_codec() {
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            codec_quit = true;
+        }
+        codec_cv.notify_all();
+        if (codec_thread.joinable()) {
+            codec_thread.join();
+        }
     }
 
     bool find_tokens() {
@@ -2352,7 +2499,19 @@ private:
     std::vector<int32_t> hist; // frame-major codes of the frames so far
 
     bool pending_tail = false; // the ISTFT holds back the overlap of the last frame
-    std::vector<float>   audio_pcm;
+    // the codec thread: GEN_WAV of a frame overlaps the backbone decode of the next one; the PCM of every
+    // frame is the same as with a serial decode, the jobs run in order
+    int32_t                             codec_threads = 0; // 0: no thread, the codec runs in the caller
+    std::thread                         codec_thread;
+    std::mutex                          codec_mu;
+    std::condition_variable             codec_cv;   // a job was queued, or quit
+    std::condition_variable             codec_done; // a job was decoded
+    std::deque<std::vector<int32_t>>    codec_jobs; // empty codes: the ISTFT tail
+    bool                                codec_busy = false;
+    bool                                codec_quit = false;
+    std::atomic<bool>                   codec_failed{false};
+    std::vector<float>   out_pcm;   // what get_output() of a stream returns
+    std::vector<float>   audio_pcm; // guarded by codec_mu while the codec thread runs
     std::vector<float>   h_state_buf;
     mtmd_helper_gen_audio_outtype out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
     std::vector<char> out_buf;
@@ -6505,6 +6664,18 @@ int32_t mtmd_helper_gen_audio_get_output(mtmd_helper_gen_audio * ctx, int32_t * 
         return 1;
     }
     return ctx->pipeline->get_output(out_sample_rate, out_data, out_data_len, out_n_samples);
+}
+
+void mtmd_helper_gen_audio_set_passes(mtmd_helper_gen_audio * ctx, int32_t n) {
+    if (ctx && ctx->pipeline) {
+        ctx->pipeline->set_passes(n);
+    }
+}
+
+void mtmd_helper_gen_audio_set_codec_threads(mtmd_helper_gen_audio * ctx, int32_t n) {
+    if (ctx && ctx->pipeline) {
+        ctx->pipeline->set_codec_threads(n);
+    }
 }
 
 int32_t mtmd_helper_gen_audio_flush(mtmd_helper_gen_audio * ctx) {

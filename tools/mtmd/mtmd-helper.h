@@ -402,6 +402,18 @@ MTMD_API int32_t mtmd_helper_gen_audio_get_output(
 // call once when generation has ended, before the last get_output() in stream mode
 MTMD_API int32_t mtmd_helper_gen_audio_flush(mtmd_helper_gen_audio * ctx);
 
+// lfm3a: the codec (GEN_WAV) of a frame runs on its own thread, with n threads, while the backbone
+// decodes the next step; n <= 0 (the default) decodes it in the calling thread like the other pipelines.
+// ggml's thread pools spin at their barriers, so n must not be more than the cores the backbone leaves
+// free (threads of the backbone + n <= cores), otherwise every step stalls behind the descheduled threads.
+// Call it before set_input(); other pipelines ignore it. The PCM is the same either way.
+MTMD_API void mtmd_helper_gen_audio_set_codec_threads(mtmd_helper_gen_audio * ctx, int32_t n);
+
+// lfm3a: depthformer (MaskGIT) passes per audio frame, 2 (default, 6+6 codebooks) or 3 (4+4+4, the model's
+// own schedule, slower); other values mean the default. The env LFM3A_MASKGIT_SCHEDULE overrides it.
+// Call it before set_input(); other pipelines ignore it.
+MTMD_API void mtmd_helper_gen_audio_set_passes(mtmd_helper_gen_audio * ctx, int32_t n);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
@@ -481,6 +493,12 @@ struct gen_audio {
     }
     void reset() {
         mtmd_helper_gen_audio_reset(ctx.get());
+    }
+    void set_codec_threads(int32_t n) {
+        mtmd_helper_gen_audio_set_codec_threads(ctx.get(), n);
+    }
+    void set_passes(int32_t n) {
+        mtmd_helper_gen_audio_set_passes(ctx.get(), n);
     }
     int32_t set_input(const struct mtmd_helper_gen_audio_inp * inp) {
         return mtmd_helper_gen_audio_set_input(ctx.get(), inp);

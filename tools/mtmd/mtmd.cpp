@@ -3711,7 +3711,7 @@ static int32_t mtmd_gen_wav_lfm3a(mtmd_context * ctx, mtmd_gen_state * state, co
 
         mtmd_subctx_encode_params params;
         params.imgs        = &batch;
-        params.n_threads   = ctx->n_threads;
+        params.n_threads   = inp->n_threads > 0 ? std::min(inp->n_threads, ctx->n_threads) : ctx->n_threads;
         params.gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_WAV;
         params.codes       = &in_codes;
         params.out_feats   = &feats;
@@ -4643,6 +4643,37 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
         return mtmd_gen_wav_zonos3(ctx, state, inp, out);
     }
 
+    // lfm3a: with every code known, the feedback embedding is the sum of 12 table rows, no graph for that
+    if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE && sctx->model.proj_type == PROJECTOR_TYPE_LFM3A_GEN &&
+        inp->codes && inp->n_codes > 0 && std::all_of(inp->codes, inp->codes + inp->n_codes, [](int32_t c) { return c >= 0; })) {
+        const ggml_tensor * w = sctx->model.gen_code_out_embd_w;
+        const size_t n_cb    = (size_t) sctx->model.gen_code_embd_w->ne[2];
+        const size_t n_vocab = (size_t) sctx->model.gen_code_embd_w->ne[1];
+        const size_t n_embd  = (size_t) w->ne[0];
+        if (inp->n_codes == n_cb && ggml_get_type_traits(w->type)->to_float != nullptr) {
+            std::vector<float>  sum(n_embd, 0.0f), row(n_embd);
+            std::vector<char>   raw(w->nb[1]);
+            bool ok = true;
+            for (size_t i = 0; i < n_cb && ok; i++) {
+                const size_t r = i * n_vocab + (size_t) inp->codes[i];
+                if ((size_t) inp->codes[i] >= n_vocab) {
+                    ok = false;
+                    break;
+                }
+                ggml_backend_tensor_get(w, raw.data(), r * w->nb[1], w->nb[1]);
+                ggml_get_type_traits(w->type)->to_float(raw.data(), row.data(), (int64_t) n_embd);
+                for (size_t j = 0; j < n_embd; j++) {
+                    sum[j] += row[j];
+                }
+            }
+            if (ok) {
+                state->out_embd = std::move(sum);
+                out->embd = state->out_embd.data();
+                return 0;
+            }
+        }
+    }
+
     if (inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE) {
         const size_t n_embd = (size_t) sctx->model.n_mmproj_embd();
 
@@ -4669,7 +4700,12 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
         params.imgs          = &batch;
         params.n_threads     = ctx->n_threads;
         params.gen_process   = MTMD_SUBCTX_GEN_PROCESS_GEN_CODE;
-        params.out_embd      = &out_embd;
+        const bool lfm3a_sel = sctx->model.proj_type == PROJECTOR_TYPE_LFM3A_GEN && inp->sel && inp->n_sel > 0;
+        if (lfm3a_sel) {
+            // the graph yields the logits of the selected codebooks only
+            params.sel.assign(inp->sel, inp->sel + inp->n_sel);
+        }
+        params.out_embd      = lfm3a_sel ? nullptr : &out_embd;
         params.out_codes     = &out_codes;
         params.out_feats     = &out_feats;
         params.code0         = inp->code0;

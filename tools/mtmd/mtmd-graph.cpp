@@ -1060,7 +1060,7 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
                         all_known = std::all_of(params->codes->begin(), params->codes->end(), [](int32_t c) { return c >= 0; });
                     }
                 }
-                builder = std::make_unique<mtmd_graph_lfm3a_gen>(ctx, img, gen_process, all_known, n_frames);
+                builder = std::make_unique<mtmd_graph_lfm3a_gen>(ctx, img, gen_process, all_known, n_frames, params ? (int) params->sel.size() : 0, params && params->lfm3a_proj_input);
             } break;
         case PROJECTOR_TYPE_ZONOS3_GEN:
             {
