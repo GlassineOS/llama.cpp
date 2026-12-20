@@ -6,7 +6,12 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -1930,7 +1935,13 @@ class lfm3a_gen_audio_pipeline : public mtmd_gen_audio_pipeline {
 public:
     using mtmd_gen_audio_pipeline::mtmd_gen_audio_pipeline;
 
+    ~lfm3a_gen_audio_pipeline() override {
+        stop_codec();
+    }
+
     void reset() override {
+        drain_codec();
+        codec_failed = false;
         seq_id = 0;
         pos = 0;
         continuing = false;
@@ -1946,6 +1957,7 @@ public:
         pcm_sent = 0;
         wav_header_sent = false;
         audio_pcm.clear();
+        out_pcm.clear();
         h_state_buf.clear();
         out_buf.clear();
     }
@@ -2041,6 +2053,10 @@ public:
 
     // one generate() step: a text token from the caller or an audio frame from the hidden state
     int32_t step_gen(llama_token sampled, const float * h_state_in, const float ** h_state_out, bool * out_stop) override {
+        if (codec_failed) {
+            LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
+            return 1;
+        }
         const bool interleaving = mode == MODE_MIXED;
         if (next_is_text()) {
             // <|im_end|> ends the response in any text slot, <|text_end|> outside an interleaved block too
@@ -2080,13 +2096,15 @@ public:
                     *h_state_out = nullptr;
                     return 0;
                 }
-                // the segment ends, the codec tail goes out and the response continues in text
+                // the segment ends, the codec tail goes out (and the codec state is reset: wait for it
+                // before the next audio frame samples) and the response continues in text
                 if (flush() != 0) {
                     return 1;
                 }
                 mode = MODE_TEXT;
             } else {
                 hist.insert(hist.end(), codes.begin(), codes.end());
+                // the codec runs on its own thread while the backbone decodes the next step
                 if (!decode_wav(codes.data(), codes.size())) {
                     return 1;
                 }
@@ -2138,15 +2156,20 @@ public:
             return 0;
         }
 
-        // streaming: only the audio produced since the previous call, every frame is decoded as it is sampled
-        const size_t n_new = audio_pcm.size() - pcm_sent;
+        // streaming: only the audio the codec thread has finished since the previous call (the frames
+        // still in the queue come with a later call or with flush()); a copy, the codec keeps appending
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            out_pcm.assign(audio_pcm.begin() + (std::ptrdiff_t) pcm_sent, audio_pcm.end());
+            pcm_sent = audio_pcm.size();
+        }
+        const size_t n_new = out_pcm.size();
         if (out_n_samples) {
             *out_n_samples = (int64_t) n_new;
         }
         if (out_type == MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM) {
-            *out_data     = (const char *) (audio_pcm.data() + pcm_sent);
+            *out_data     = (const char *) out_pcm.data();
             *out_data_len = n_new * sizeof(float);
-            pcm_sent = audio_pcm.size();
             return 0;
         }
         out_buf.clear();
@@ -2154,14 +2177,14 @@ public:
             write_wav16_header(out_buf, UINT32_MAX, info.sample_rate);
             wav_header_sent = true;
         }
-        append_wav16_pcm(out_buf, audio_pcm.data() + pcm_sent, n_new);
-        pcm_sent = audio_pcm.size();
+        append_wav16_pcm(out_buf, out_pcm.data(), n_new);
         *out_data     = out_buf.data();
         *out_data_len = out_buf.size();
         return 0;
     }
 
     // the ISTFT holds back the overlap of the last frame
+    // (queued behind the frames of the codec thread, and waits for all of them)
     int32_t flush() override {
         if (pending_tail) {
             if (!decode_wav(nullptr, 0)) {
@@ -2169,7 +2192,8 @@ public:
             }
             pending_tail = false;
         }
-        return 0;
+        drain_codec();
+        return codec_failed ? 1 : 0;
     }
 
 private:
@@ -2277,20 +2301,66 @@ private:
         return (int32_t) n_vocab - 1;
     }
 
-    // n_codes == 0 flushes the ISTFT tail
+    // n_codes == 0 flushes the ISTFT tail; queued for the codec thread, which decodes the jobs in order
     bool decode_wav(const int32_t * codes, size_t n_codes) {
-        mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
-        inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
-        inp.codes      = const_cast<int32_t *>(codes);
-        inp.n_codes    = n_codes;
-        mtmd_gen_out out{};
-        if (mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) != 0) {
-            LOG_ERR("mtmd_helper_gen_audio: codec decode failed\n");
-            return false;
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            if (!codec_thread.joinable()) {
+                codec_quit   = false;
+                codec_thread = std::thread([this]() { codec_loop(); });
+            }
+            codec_jobs.emplace_back(codes, codes + n_codes);
         }
-        audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+        codec_cv.notify_one();
         pending_tail = n_codes > 0;
         return true;
+    }
+
+    void codec_loop() {
+        std::unique_lock<std::mutex> lock(codec_mu);
+        for (;;) {
+            codec_cv.wait(lock, [this]() { return codec_quit || !codec_jobs.empty(); });
+            if (codec_jobs.empty()) {
+                return; // quit, nothing left
+            }
+            const std::vector<int32_t> codes = std::move(codec_jobs.front());
+            codec_jobs.pop_front();
+            codec_busy = true;
+            lock.unlock();
+
+            mtmd_gen_inp inp = mtmd_gen_inp_default(mctx);
+            inp.type       = MTMD_GEN_PROCESS_TYPE_GEN_WAV;
+            inp.codes      = codes.empty() ? nullptr : const_cast<int32_t *>(codes.data());
+            inp.n_codes    = codes.size();
+            mtmd_gen_out out{};
+            const bool ok = !codec_failed && mtmd_gen_audio_process(mctx, gen_state.get(), &inp, &out) == 0;
+
+            lock.lock();
+            if (ok) {
+                audio_pcm.insert(audio_pcm.end(), out.audio, out.audio + out.n_samples);
+            } else {
+                codec_failed = true;
+            }
+            codec_busy = false;
+            codec_done.notify_all();
+        }
+    }
+
+    // waits until every queued job is decoded
+    void drain_codec() {
+        std::unique_lock<std::mutex> lock(codec_mu);
+        codec_done.wait(lock, [this]() { return codec_jobs.empty() && !codec_busy; });
+    }
+
+    void stop_codec() {
+        {
+            std::lock_guard<std::mutex> lock(codec_mu);
+            codec_quit = true;
+        }
+        codec_cv.notify_all();
+        if (codec_thread.joinable()) {
+            codec_thread.join();
+        }
     }
 
     bool find_tokens() {
@@ -2352,7 +2422,18 @@ private:
     std::vector<int32_t> hist; // frame-major codes of the frames so far
 
     bool pending_tail = false; // the ISTFT holds back the overlap of the last frame
-    std::vector<float>   audio_pcm;
+    // the codec thread: GEN_WAV of a frame overlaps the backbone decode of the next one; the PCM of every
+    // frame is the same as with a serial decode, the jobs run in order
+    std::thread                         codec_thread;
+    std::mutex                          codec_mu;
+    std::condition_variable             codec_cv;   // a job was queued, or quit
+    std::condition_variable             codec_done; // a job was decoded
+    std::deque<std::vector<int32_t>>    codec_jobs; // empty codes: the ISTFT tail
+    bool                                codec_busy = false;
+    bool                                codec_quit = false;
+    std::atomic<bool>                   codec_failed{false};
+    std::vector<float>   out_pcm;   // what get_output() of a stream returns
+    std::vector<float>   audio_pcm; // guarded by codec_mu while the codec thread runs
     std::vector<float>   h_state_buf;
     mtmd_helper_gen_audio_outtype out_type = MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV;
     std::vector<char> out_buf;
