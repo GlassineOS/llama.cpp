@@ -5153,6 +5153,56 @@ static void qs_tm_mm_generic(int nbits, int64_t nb, int64_t nt, int64_t t0, int6
     }
 }
 
+// ---- int8-table variant ("tmac-i8"): ONE signed byte per table entry, t8[idx] = round(T[idx] / 4), ties to even, computed in integers
+// as (T + 1 + ((T >> 2) & 1)) >> 2 (= lrintf(T * 0.25f)); |t8| <= 127. Ties-to-even matters: round-half-up is biased (+0.5 per
+// entry, the same sign in every entry, so it adds up over the K/4 groups: 20-50 % output error), half-away-from-zero correlates with the sign of T. The factor 4 moves into the scale: result = A8 * 2 * d_w * d_y with
+// A8 = sum_p 2^p sum_g t8_g[idx_p]; |A8| <= 3 * 8 * 127 = 3048 (QS2) / 7 * 8 * 127 = 7112 (QS3), far below int16. Only the
+// table rounding is lossy (<= 2 / 4 per entry of the exact T, i.e. <= 0.5 table units, uniform-ish error, not biased);
+// the integer sum and the float step are exact and defined, so the NEON and the scalar path give identical bits.
+// float step per block and row: acc = fmaf((float) A8, d_w * sc, acc), sc = 2 * d_y; blocks in order.
+// tables of nblk q8_0 blocks: tab = nblk * 128 bytes (t8[8][16] per block), sc[l] = 2 * d_y
+static void qs_tm_tables_i8_generic(const block_q8_0 * q, int64_t nblk, int8_t * GGML_RESTRICT tab, float * GGML_RESTRICT sc) {
+    for (int64_t l = 0; l < nblk; l++) {
+        sc[l] = 2.0f * GGML_CPU_FP16_TO_FP32(q[l].d);
+        for (int g = 0; g < 8; g++) {
+            const int8_t * x = q[l].qs + 4 * g;
+            for (int idx = 0; idx < 16; idx++) {
+                int T = 0;
+                for (int e = 0; e < 4; e++) T += ((idx >> e) & 1) ? x[e] : -x[e];
+                tab[l * 128 + g * 16 + idx] = (int8_t) ((T + 1 + ((T >> 2) & 1)) >> 2);
+            }
+        }
+    }
+}
+
+static void qs_tm_mm_i8_generic(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * GGML_RESTRICT s, size_t bs,
+                                const uint8_t * GGML_RESTRICT vx, const int8_t * GGML_RESTRICT tab, const float * GGML_RESTRICT sc, int nr) {
+    const size_t blk = qs_tm_blk(nbits);
+    for (int m = 0; m < nr; m++) {
+        for (int64_t t = t0; t < t1; t++) {
+            float acc[16] = { 0 };
+            for (int64_t l = 0; l < nb; l++) {
+                const uint8_t * w = vx + qs_tm_off(nt, nb, t, l, blk);
+                const int8_t * tb = tab + ((size_t) m * nb + l) * 128;
+                for (int r = 0; r < 16; r++) {
+                    int A = 0;
+                    for (int g = 0; g < 8; g++) {
+                        const int v = w[32 + 16 * g + r];
+                        int idx[3] = { v & 15, v >> 4, 0 };
+                        if (nbits == 3) idx[2] = (w[160 + 16 * (g & 3) + r] >> (4 * (g >> 2))) & 15;
+                        for (int p = 0; p < nbits; p++) A += (int) tb[g * 16 + idx[p]] << p;
+                    }
+                    uint16_t dh; memcpy(&dh, w + 2 * r, 2);
+                    const float dw = GGML_CPU_FP16_TO_FP32(dh);
+                    const float f = dw * sc[(size_t) m * nb + l];
+                    acc[r] = fmaf((float) A, f, acc[r]);
+                }
+            }
+            for (int r = 0; r < 16; r++) s[(size_t) m * bs + 16 * t + r] = acc[r];
+        }
+    }
+}
+
 #if defined(__aarch64__) && defined(__ARM_NEON)
 // sign vectors for idx 0..7 (bits 0..2); bit 3 (the sign of x3) is handled as T[idx] = P[idx & 7] -/+ x3
 static const int16_t qs_tm_sgn[3][8] = {
@@ -5256,6 +5306,97 @@ template <int NBITS, int M> static __attribute__((noinline)) void qs_tm_chunk_ro
         qs_tm_tile<NBITS, M>(base + (size_t) t * nbc * BLK, nbc, tc, tstride, scc, sstride, s + 16 * t, bs, c == 0);
     }
 }
+
+// ---- int8-table NEON kernels (see qs_tm_tables_i8_generic for the definition)
+// round(T / 4) ties to even = (T + 1 + ((T >> 2) & 1)) >> 2
+#define QS_TM_RNE4(T) vshrq_n_s16(vaddq_s16(vaddq_s16((T), vandq_s16(vshrq_n_s16((T), 2), vdupq_n_s16(1))), vdupq_n_s16(1)), 2)
+static void qs_tm_tables_i8(const block_q8_0 * GGML_RESTRICT q, int64_t nblk, int8_t * GGML_RESTRICT tab, float * GGML_RESTRICT sc) {
+    const int16x8_t s0 = vld1q_s16(qs_tm_sgn[0]), s1 = vld1q_s16(qs_tm_sgn[1]), s2 = vld1q_s16(qs_tm_sgn[2]);
+    for (int64_t l = 0; l < nblk; l++) {
+        sc[l] = 2.0f * GGML_CPU_FP16_TO_FP32(q[l].d);
+        int8_t * t = tab + l * 128;
+        for (int h = 0; h < 4; h++) {
+            const int16x8_t XS = vmovl_s8(vld1_s8(q[l].qs + 8 * h));   // two groups of 4
+            #define QS_TM_GROUP8(J, OUT)                                                                                   \
+            {                                                                                                               \
+                int16x8_t P = vmulq_laneq_s16(s0, XS, 4 * J + 0);                                                           \
+                P = vmlaq_laneq_s16(P, s1, XS, 4 * J + 1);                                                                  \
+                P = vmlaq_laneq_s16(P, s2, XS, 4 * J + 2);                                                                  \
+                const int16x8_t x3 = vdupq_laneq_s16(XS, 4 * J + 3);                                                        \
+                const int16x8_t tl = QS_TM_RNE4(vsubq_s16(P, x3)), th = QS_TM_RNE4(vaddq_s16(P, x3));                       \
+                vst1q_s8(OUT, vcombine_s8(vmovn_s16(tl), vmovn_s16(th)));                                                   \
+            }
+            QS_TM_GROUP8(0, t + 32 * h)
+            QS_TM_GROUP8(1, t + 32 * h + 16)
+            #undef QS_TM_GROUP8
+        }
+    }
+}
+
+template <int NBITS, int M> static QS_INL void qs_tm_tile_i8(const uint8_t * GGML_RESTRICT w, int nbc, const int8_t * GGML_RESTRICT tab, size_t tstride,
+                                                             const float * GGML_RESTRICT sc, size_t sstride, float * GGML_RESTRICT out, size_t ostride, bool first) {
+    constexpr size_t BLK = NBITS == 2 ? 160 : 224;
+    float32x4_t acc[M][4];
+    for (int m = 0; m < M; m++) for (int q = 0; q < 4; q++) acc[m][q] = first ? vdupq_n_f32(0) : vld1q_f32(out + m * ostride + 4 * q);
+    const uint8x16_t m15 = vdupq_n_u8(15);
+    for (int l = 0; l < nbc; l++) {
+        const uint8_t * wb = w + (size_t) l * BLK;
+        int16x8_t S0[M], S1[M];
+        for (int m = 0; m < M; m++) { S0[m] = S1[m] = vdupq_n_s16(0); }
+        auto step = [&](int g, uint8x16_t vv, uint8x16_t i2) __attribute__((always_inline)) {
+            const uint8x16_t ix0 = vandq_u8(vv, m15), ix1 = vshrq_n_u8(vv, 4);
+            #pragma GCC unroll 4
+            for (int m = 0; m < M; m++) {
+                const int8x16_t t = vld1q_s8(tab + m * tstride + (size_t) l * 128 + g * 16);
+                const int8x16_t r0 = vqtbl1q_s8(t, ix0), r1 = vqtbl1q_s8(t, ix1);
+                S0[m] = vaddw_s8(S0[m], vget_low_s8(r0));      S0[m] = vmlal_s8(S0[m], vget_low_s8(r1), vdup_n_s8(2));
+                S1[m] = vaddw_high_s8(S1[m], r0);              S1[m] = vmlal_high_s8(S1[m], r1, vdupq_n_s8(2));
+                if constexpr (NBITS == 3) {
+                    const int8x16_t r2 = vqtbl1q_s8(t, i2);
+                    S0[m] = vmlal_s8(S0[m], vget_low_s8(r2), vdup_n_s8(4));
+                    S1[m] = vmlal_high_s8(S1[m], r2, vdupq_n_s8(4));
+                }
+            }
+        };
+        if constexpr (NBITS == 2) {
+            #pragma GCC unroll 8
+            for (int g = 0; g < 8; g++) {
+                step(g, vld1q_u8(wb + 32 + 16 * g), vdupq_n_u8(0));
+            }
+        } else {
+            #pragma GCC unroll 8
+            for (int g = 0; g < 4; g++) {
+                const uint8x16_t u = vld1q_u8(wb + 160 + 16 * g);
+                step(g,     vld1q_u8(wb + 32 + 16 * g),       vandq_u8(u, m15));
+                step(g + 4, vld1q_u8(wb + 32 + 16 * (g + 4)), vshrq_n_u8(u, 4));
+            }
+        }
+        const uint16x8_t d0 = vld1q_u16((const uint16_t *) wb), d1 = vld1q_u16((const uint16_t *) wb + 8);
+        const float32x4_t dw[4] = { vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(d0))), vcvt_high_f32_f16(vreinterpretq_f16_u16(d0)),
+                                    vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(d1))), vcvt_high_f32_f16(vreinterpretq_f16_u16(d1)) };
+        #pragma GCC unroll 4
+        for (int m = 0; m < M; m++) {
+            const float s = sc[m * sstride + l];
+            acc[m][0] = vfmaq_f32(acc[m][0], vcvtq_f32_s32(vmovl_s16(vget_low_s16(S0[m]))), vmulq_n_f32(dw[0], s));
+            acc[m][1] = vfmaq_f32(acc[m][1], vcvtq_f32_s32(vmovl_high_s16(S0[m])),          vmulq_n_f32(dw[1], s));
+            acc[m][2] = vfmaq_f32(acc[m][2], vcvtq_f32_s32(vmovl_s16(vget_low_s16(S1[m]))), vmulq_n_f32(dw[2], s));
+            acc[m][3] = vfmaq_f32(acc[m][3], vcvtq_f32_s32(vmovl_high_s16(S1[m])),          vmulq_n_f32(dw[3], s));
+        }
+    }
+    for (int m = 0; m < M; m++) for (int q = 0; q < 4; q++) vst1q_f32(out + m * ostride + 4 * q, acc[m][q]);
+}
+
+template <int NBITS, int M> static __attribute__((noinline)) void qs_tm_chunk_rows_i8(const uint8_t * GGML_RESTRICT vx, int64_t nb, int64_t nt, int64_t t0, int64_t t1, int64_t c,
+        const int8_t * GGML_RESTRICT tab, size_t tstride, const float * GGML_RESTRICT sc, size_t sstride, float * GGML_RESTRICT s, size_t bs) {
+    constexpr size_t BLK = NBITS == 2 ? 160 : 224;
+    const int nbc = (int) MIN((int64_t) TM_CH, nb - c * TM_CH);
+    const uint8_t * base = vx + (size_t) (c * TM_CH * nt) * BLK;
+    const int8_t * tc = tab + (size_t) c * TM_CH * 128;
+    const float * scc = sc + c * TM_CH;
+    for (int64_t t = t0; t < t1; t++) {
+        qs_tm_tile_i8<NBITS, M>(base + (size_t) t * nbc * BLK, nbc, tc, tstride, scc, sstride, s + 16 * t, bs, c == 0);
+    }
+}
 #endif
 
 // Activation rows per weight pass. 4 rows per pass spill (16 float accumulators + 12 integer accumulators > 32 vector registers:
@@ -5305,11 +5446,69 @@ static void qs_tm_build(const block_q8_0 * q, int64_t nblk, uint8_t * tab, float
 #endif
 }
 
+// i8 variant: tiles of up to 4 activation rows (8 int16 + 16 float accumulators fit the register file)
+static void qs_tm_mm_i8(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs,
+                        const uint8_t * vx, const int8_t * tab, const float * sc, int nr) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const int64_t nch = (nb + TM_CH - 1) / TM_CH;
+    const size_t ts = (size_t) nb * 128, ss = (size_t) nb;
+    for (int64_t c = 0; c < nch; c++) {
+        int m = 0;
+        while (m < nr) {
+            const int k = nr - m >= 4 ? 4 : nr - m;
+            const int8_t * tm = tab + m * ts; const float * sm = sc + m * ss; float * sd = s + m * bs;
+            #define QS_TM_CALL(NB, K) qs_tm_chunk_rows_i8<NB, K>(vx, nb, nt, t0, t1, c, tm, ts, sm, ss, sd, bs)
+            if (nbits == 2) {
+                switch (k) { case 1: QS_TM_CALL(2, 1); break; case 2: QS_TM_CALL(2, 2); break; case 3: QS_TM_CALL(2, 3); break; default: QS_TM_CALL(2, 4); break; }
+            } else {
+                switch (k) { case 1: QS_TM_CALL(3, 1); break; case 2: QS_TM_CALL(3, 2); break; case 3: QS_TM_CALL(3, 3); break; default: QS_TM_CALL(3, 4); break; }
+            }
+            #undef QS_TM_CALL
+            m += k;
+        }
+    }
+#else
+    qs_tm_mm_i8_generic(nbits, nb, nt, t0, t1, s, bs, vx, tab, sc, nr);
+#endif
+}
+
+static void qs_tm_build_i8(const block_q8_0 * q, int64_t nblk, int8_t * tab, float * sc) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    qs_tm_tables_i8(q, nblk, tab, sc);
+#else
+    qs_tm_tables_i8_generic(q, nblk, tab, sc);
+#endif
+}
+
+// GGML_QS_TMAC_I8: unset / anything else = auto (int8 tables for 2..4 activation rows, exact otherwise); "0" = never; "all" = always
+enum qs_i8_mode { QS_I8_AUTO = 0, QS_I8_NEVER = 1, QS_I8_ALL = 2 };
+static qs_i8_mode qs_tm_i8_mode() {
+    static const qs_i8_mode mode = []() {
+        const char * e = getenv("GGML_QS_TMAC_I8");
+        if (e && !strcmp(e, "0")) return QS_I8_NEVER;
+        if (e && !strcmp(e, "all")) return QS_I8_ALL;
+        return QS_I8_AUTO;
+    }();
+    return mode;
+}
+static inline bool qs_tm_use_i8(int64_t ne11) {
+    const qs_i8_mode m = qs_tm_i8_mode();
+    return m == QS_I8_ALL || (m == QS_I8_AUTO && ne11 >= 2 && ne11 <= 4);
+}
+
 // test hooks
 extern "C" void ggml_qs_tmac_tables(const void * q8, int64_t nblk, uint8_t * tab, float * sc)           { qs_tm_build((const block_q8_0 *) q8, nblk, tab, sc); }
 extern "C" void ggml_qs_tmac_tables_generic(const void * q8, int64_t nblk, uint8_t * tab, float * sc)   { qs_tm_tables_generic((const block_q8_0 *) q8, nblk, tab, sc); }
 extern "C" void ggml_qs_tmac_mm(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs, const void * vx, const void * tab, const float * sc, int nr) {
     qs_tm_mm(nbits, nb, nt, t0, t1, s, bs, (const uint8_t *) vx, (const uint8_t *) tab, sc, nr);
+}
+extern "C" void ggml_qs_tmac_tables_i8(const void * q8, int64_t nblk, int8_t * tab, float * sc)         { qs_tm_build_i8((const block_q8_0 *) q8, nblk, tab, sc); }
+extern "C" void ggml_qs_tmac_tables_i8_generic(const void * q8, int64_t nblk, int8_t * tab, float * sc) { qs_tm_tables_i8_generic((const block_q8_0 *) q8, nblk, tab, sc); }
+extern "C" void ggml_qs_tmac_mm_i8(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs, const void * vx, const int8_t * tab, const float * sc, int nr) {
+    qs_tm_mm_i8(nbits, nb, nt, t0, t1, s, bs, (const uint8_t *) vx, tab, sc, nr);
+}
+extern "C" void ggml_qs_tmac_mm_i8_generic(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs, const void * vx, const int8_t * tab, const float * sc, int nr) {
+    qs_tm_mm_i8_generic(nbits, nb, nt, t0, t1, s, bs, (const uint8_t *) vx, tab, sc, nr);
 }
 extern "C" void ggml_qs_tmac_mm_generic(int nbits, int64_t nb, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs, const void * vx, const void * tab, const float * sc, int nr) {
     qs_tm_mm_generic(nbits, nb, nt, t0, t1, s, bs, (const uint8_t *) vx, (const uint8_t *) tab, sc, nr);
@@ -5342,6 +5541,8 @@ template <int NBITS> class qs_tmac_tensor_traits : public tensor_traits_base {
         float *       sc  = (float *) (tab + (size_t) R * nb * 256);
         block_q8_0 * scr  = (block_q8_0 *) ((char *) sc + GGML_PAD((size_t) R * nb * sizeof(float), 64)) + (size_t) ith * nb;
 
+        const bool i8 = qs_tm_use_i8(ne11);   // 2..4 activation rows (speculative verification): int8 tables, see qs_tm_tables_i8_generic
+
         // phase 1: q8_0 quantization + tables, the R * nb blocks split evenly over the threads
         {
             const int64_t b0 = R * nb * ith / nth, b1 = R * nb * (ith + 1) / nth;
@@ -5350,7 +5551,11 @@ template <int NBITS> class qs_tmac_tensor_traits : public tensor_traits_base {
                 const int64_t i12 = r / ne11, i11 = r % ne11;
                 const float * x = (const float *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]);
                 ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x + l0 * QK_QS, scr, cnt * QK_QS);
-                qs_tm_build(scr, cnt, tab + (size_t) b * 256, sc + b);
+                if (i8) {
+                    qs_tm_build_i8(scr, cnt, (int8_t *) tab + (size_t) b * 128, sc + b);
+                } else {
+                    qs_tm_build(scr, cnt, tab + (size_t) b * 256, sc + b);
+                }
                 b += cnt;
             }
         }
@@ -5368,7 +5573,11 @@ template <int NBITS> class qs_tmac_tensor_traits : public tensor_traits_base {
         while (current_chunk < nchunk0 * ne12) {
             const int64_t i12 = current_chunk / nchunk0, t0 = (current_chunk % nchunk0) * cg, t1 = MIN(t0 + cg, nt);
             float * dst = (float *) ((char *) op->data + i12 * op->nb[2]);
-            qs_tm_mm(NBITS, nb, nt, t0, t1, dst, bs, (const uint8_t *) src0->data, tab + (size_t) i12 * ne11 * nb * 256, sc + (size_t) i12 * ne11 * nb, (int) ne11);
+            if (i8) {
+                qs_tm_mm_i8(NBITS, nb, nt, t0, t1, dst, bs, (const uint8_t *) src0->data, (const int8_t *) tab + (size_t) i12 * ne11 * nb * 128, sc + (size_t) i12 * ne11 * nb, (int) ne11);
+            } else {
+                qs_tm_mm(NBITS, nb, nt, t0, t1, dst, bs, (const uint8_t *) src0->data, tab + (size_t) i12 * ne11 * nb * 256, sc + (size_t) i12 * ne11 * nb, (int) ne11);
+            }
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
         }
         return true;
