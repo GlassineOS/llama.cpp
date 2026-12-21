@@ -4759,6 +4759,250 @@ template <> void gemv<block_qs3, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t 
 template <> void gemm<block_qs2, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemm_qs2_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
 template <> void gemm<block_qs3, 8, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) { ggml_gemm_qs3_4x8_q8_0(n, s, bs, vx, vy, nr, nc); }
 
+// ---- QS2/QS3, 16 weight rows interleaved, multi-row activation kernels (no dotprod needed) ----
+// Block of 16 rows x 32 elements: d[16]; qs[b][row] (b = 0..7, byte b of a row holds elements b, b+8, b+16, b+24 at
+// shifts 0,2,4,6, so one 16-byte load covers byte b of 16 rows); QS3 adds qh[p][row] with p = b/2: bit 4*(b&1)+k is
+// the third bit of element 8k+b. One shift of the qs vector therefore gives the codes of 16 rows for 16 elements
+// at once and each code is multiplied (vmull_s8) with the SAME activation byte (ld1r), so there is no horizontal sum
+// per block: the 32 products of a lane fit int16 (|c*y| <= 7*127, 32 terms) and sum(2c-(2^b-1))*y = 2*A - (2^b-1)*sum(y).
+// The activation row is quantized once into qs_act_blk (q8_0 plus its half scale and the offset term); up to 4
+// activation rows share one unpack of the weights.
+typedef struct { ggml_half d[16]; uint8_t qs[128]; } block_qs2x16;
+typedef struct { ggml_half d[16]; uint8_t qs[128]; uint8_t qh[64]; } block_qs3x16;
+typedef struct { int8_t qs[32]; float hy; int32_t nsy; } qs_act_blk;   // hy = d_y / 2, nsy = -(2^b - 1) * sum(qs)
+static_assert(sizeof(block_qs2x16) == 16 * sizeof(block_qs2), "qs2x16 size");
+static_assert(sizeof(block_qs3x16) == 16 * sizeof(block_qs3), "qs3x16 size");
+static_assert(sizeof(qs_act_blk) == 40, "qs_act_blk size");
+
+extern "C" void ggml_repack_qs_16rows(int nbits, void * GGML_RESTRICT dst, const void * GGML_RESTRICT src, int64_t nrow, int64_t nblocks) {
+    for (int64_t g = 0; g < nrow / 16; g++) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            if (nbits == 2) {
+                const block_qs2 * s = (const block_qs2 *) src + g * 16 * nblocks + x;
+                block_qs2x16 * o = (block_qs2x16 *) dst + g * nblocks + x;
+                for (int r = 0; r < 16; r++) {
+                    o->d[r] = s[r * nblocks].d;
+                    for (int b = 0; b < 8; b++) o->qs[b * 16 + r] = s[r * nblocks].qs[b];
+                }
+            } else {
+                const block_qs3 * s = (const block_qs3 *) src + g * 16 * nblocks + x;
+                block_qs3x16 * o = (block_qs3x16 *) dst + g * nblocks + x;
+                memset(o->qh, 0, sizeof(o->qh));
+                for (int r = 0; r < 16; r++) {
+                    o->d[r] = s[r * nblocks].d;
+                    for (int b = 0; b < 8; b++) {
+                        o->qs[b * 16 + r] = s[r * nblocks].qs[b];
+                        for (int k = 0; k < 4; k++) {
+                            const int hb = (s[r * nblocks].qh[k] >> b) & 1;   // bit 2 of element 8k+b
+                            o->qh[(b >> 1) * 16 + r] |= (uint8_t) (hb << (4 * (b & 1) + k));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// quantize one f32 row (n % 32 == 0) into nb qs_act_blk; scratch = nb block_q8_0
+extern "C" void ggml_qs_quantize_act(int nbits, const float * GGML_RESTRICT x, void * GGML_RESTRICT dst, int64_t n, void * GGML_RESTRICT scratch) {
+    const int64_t nb = n / QK_QS;
+    block_q8_0 * q = (block_q8_0 *) scratch;
+    qs_act_blk * o = (qs_act_blk *) dst;
+    ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x, q, n);
+    const int off = (1 << nbits) - 1;
+    for (int64_t l = 0; l < nb; l++) {
+        int sum = 0;
+        for (int j = 0; j < 32; j++) { o[l].qs[j] = q[l].qs[j]; sum += q[l].qs[j]; }
+        o[l].hy  = 0.5f * GGML_CPU_FP16_TO_FP32(q[l].d);
+        o[l].nsy = -off * sum;
+    }
+}
+
+// scalar reference of the kernels below; s[m * bs + 16 * x + r], nc % 16 == 0, vy = nr rows of n / 32 qs_act_blk
+template <int NBITS> static void qs16_mm_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    using BX = typename std::conditional<NBITS == 2, block_qs2x16, block_qs3x16>::type;
+    const int nb = n / QK_QS;
+    for (int m = 0; m < nr; m++) {
+        const qs_act_blk * a = (const qs_act_blk *) vy + (size_t) m * nb;
+        for (int x = 0; x < nc / 16; x++) {
+            const BX * bx = (const BX *) vx + (size_t) x * nb;
+            float acc[16] = { 0 };
+            for (int l = 0; l < nb; l++) {
+                for (int r = 0; r < 16; r++) {
+                    int A = 0;
+                    for (int j = 0; j < 32; j++) {
+                        const int b = j & 7, k = j >> 3;
+                        int c = (bx[l].qs[b * 16 + r] >> (2 * k)) & 3;
+                        if (NBITS == 3) c |= ((((const block_qs3x16 *) &bx[l])->qh[(b >> 1) * 16 + r] >> (4 * (b & 1) + k)) & 1) << 2;
+                        A += c * a[l].qs[j];
+                    }
+                    acc[r] += (float) (2 * A + a[l].nsy) * GGML_CPU_FP16_TO_FP32(bx[l].d[r]) * a[l].hy;
+                }
+            }
+            for (int r = 0; r < 16; r++) s[(size_t) m * bs + 16 * x + r] = acc[r];
+        }
+    }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define QS_INL inline __attribute__((always_inline))
+template <int S> static QS_INL uint8x16_t qs_sh(uint8x16_t h) {
+    if constexpr (S > 0) { return vshlq_n_u8(h, S); } else if constexpr (S < 0) { return vshrq_n_u8(h, -S); } else { return h; }
+}
+// codes of plane K (elements 8K+B) of 16 rows; E = B & 1 picks the nibble of qh
+template <int NBITS, int K, int E> static QS_INL int8x16_t qs16_code(uint8x16_t v, uint8x16_t h) {
+    uint8x16_t c;
+    if constexpr (K == 0) { c = vandq_u8(v, vdupq_n_u8(3)); }
+    else if constexpr (K == 3) { c = vshrq_n_u8(v, 6); }
+    else { c = vandq_u8(vshrq_n_u8(v, 2 * K), vdupq_n_u8(3)); }
+    if constexpr (NBITS == 3) { c = vbslq_u8(vdupq_n_u8(4), qs_sh<2 - (4 * E + K)>(h), c); }
+    return vreinterpretq_s8_u8(c);
+}
+template <int M, int B, int K> static QS_INL void qs16_mac(int8x16_t c, const qs_act_blk * a, int nb, int l, int16x8_t A[M][2]) {
+    for (int i = 0; i < M; i++) {
+        const int8x16_t y = vld1q_dup_s8(a[(size_t) i * nb + l].qs + 8 * K + B);
+        if constexpr (B == 0 && K == 0) {
+            A[i][0] = vmull_s8(vget_low_s8(c), vget_low_s8(y));
+            A[i][1] = vmull_high_s8(c, y);
+        } else {
+            A[i][0] = vmlal_s8(A[i][0], vget_low_s8(c), vget_low_s8(y));
+            A[i][1] = vmlal_high_s8(A[i][1], c, y);
+        }
+    }
+}
+template <int NBITS, int M, int B> static QS_INL void qs16_byte(const uint8_t * qs, const uint8_t * qh, const qs_act_blk * a, int nb, int l, int16x8_t A[M][2]) {
+    const uint8x16_t v = vld1q_u8(qs + 16 * B);
+    uint8x16_t h = vdupq_n_u8(0);
+    if constexpr (NBITS == 3) { h = vld1q_u8(qh + 16 * (B >> 1)); }
+    qs16_mac<M, B, 0>(qs16_code<NBITS, 0, (B & 1)>(v, h), a, nb, l, A);
+    qs16_mac<M, B, 1>(qs16_code<NBITS, 1, (B & 1)>(v, h), a, nb, l, A);
+    qs16_mac<M, B, 2>(qs16_code<NBITS, 2, (B & 1)>(v, h), a, nb, l, A);
+    qs16_mac<M, B, 3>(qs16_code<NBITS, 3, (B & 1)>(v, h), a, nb, l, A);
+}
+
+// 16 weight rows x M activation rows over all blocks of the row
+template <int NBITS, int M> static void qs16_tile(int nb, const uint8_t * bx, const qs_act_blk * a, float * s, size_t bs) {
+    constexpr size_t BSZ = NBITS == 2 ? sizeof(block_qs2x16) : sizeof(block_qs3x16);
+    float32x4_t F[M][4];
+    for (int i = 0; i < M; i++) for (int j = 0; j < 4; j++) F[i][j] = vdupq_n_f32(0.0f);
+    for (int l = 0; l < nb; l++) {
+        const uint8_t * p = bx + (size_t) l * BSZ;
+        __builtin_prefetch(p + 3 * BSZ);
+        __builtin_prefetch(p + 3 * BSZ + 64);
+        const uint8_t * qs = p + 32;
+        const uint8_t * qh = p + 160;
+        int16x8_t A[M][2];
+        qs16_byte<NBITS, M, 0>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 1>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 2>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 3>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 4>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 5>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 6>(qs, qh, a, nb, l, A);
+        qs16_byte<NBITS, M, 7>(qs, qh, a, nb, l, A);
+        const uint16x8_t d0 = vld1q_u16((const uint16_t *) p), d1 = vld1q_u16((const uint16_t *) p + 8);
+        const float32x4_t dw[4] = { vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(d0))), vcvt_high_f32_f16(vreinterpretq_f16_u16(d0)),
+                                    vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(d1))), vcvt_high_f32_f16(vreinterpretq_f16_u16(d1)) };
+        for (int i = 0; i < M; i++) {
+            const qs_act_blk * ab = a + (size_t) i * nb + l;
+            const int32x4_t nsy = vdupq_n_s32(ab->nsy);   // 2*A + nsy = sum((2c - (2^b-1)) * y)
+            const int32x4_t r[4] = { vmlal_n_s16(nsy, vget_low_s16(A[i][0]), 2), vmlal_high_n_s16(nsy, A[i][0], 2),
+                                     vmlal_n_s16(nsy, vget_low_s16(A[i][1]), 2), vmlal_high_n_s16(nsy, A[i][1], 2) };
+            for (int j = 0; j < 4; j++) F[i][j] = vfmaq_f32(F[i][j], vcvtq_f32_s32(r[j]), vmulq_n_f32(dw[j], ab->hy));
+        }
+    }
+    for (int i = 0; i < M; i++) for (int j = 0; j < 4; j++) vst1q_f32(s + i * bs + 4 * j, F[i][j]);
+}
+
+template <int NBITS> static void qs16_mm(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    constexpr size_t BSZ = NBITS == 2 ? sizeof(block_qs2x16) : sizeof(block_qs3x16);
+    const int nb = n / QK_QS;
+    const qs_act_blk * a = (const qs_act_blk *) vy;
+    for (int x = 0; x < nc / 16; x++) {
+        const uint8_t * bx = (const uint8_t *) vx + (size_t) x * nb * BSZ;
+        int m = 0;
+        for (; m + 4 <= nr; m += 4) qs16_tile<NBITS, 4>(nb, bx, a + (size_t) m * nb, s + m * bs + 16 * x, bs);
+        switch (nr - m) {
+            case 3: qs16_tile<NBITS, 3>(nb, bx, a + (size_t) m * nb, s + m * bs + 16 * x, bs); break;
+            case 2: qs16_tile<NBITS, 2>(nb, bx, a + (size_t) m * nb, s + m * bs + 16 * x, bs); break;
+            case 1: qs16_tile<NBITS, 1>(nb, bx, a + (size_t) m * nb, s + m * bs + 16 * x, bs); break;
+            default: break;
+        }
+    }
+}
+#else
+template <int NBITS> static void qs16_mm(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    qs16_mm_generic<NBITS>(n, s, bs, vx, vy, nr, nc);
+}
+#endif
+
+extern "C" void ggml_qs16_mm(int nbits, int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    if (nbits == 2) qs16_mm<2>(n, s, bs, vx, vy, nr, nc); else qs16_mm<3>(n, s, bs, vx, vy, nr, nc);
+}
+extern "C" void ggml_qs16_mm_generic(int nbits, int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    if (nbits == 2) qs16_mm_generic<2>(n, s, bs, vx, vy, nr, nc); else qs16_mm_generic<3>(n, s, bs, vx, vy, nr, nc);
+}
+
+template <int NBITS> class qs16_tensor_traits : public tensor_traits_base {
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const int64_t nb = op->src[1]->ne[0] / QK_QS;
+        size = (size_t) ggml_nrows(op->src[1]) * nb * sizeof(qs_act_blk) + (size_t) n_threads * nb * sizeof(block_q8_0) + 64;
+        return true;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        constexpr size_t BSZ = NBITS == 2 ? sizeof(block_qs2x16) : sizeof(block_qs3x16);
+        const int ith = params->ith, nth = params->nth;
+        const int64_t K = src1->ne[0], nb = K / QK_QS, ne11 = src1->ne[1], ne12 = src1->ne[2];
+        const int64_t ne01 = src0->ne[1];
+        GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1 && src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ne01 % 16 == 0 && src0->ne[0] == K && src1->nb[0] == sizeof(float));
+
+        qs_act_blk * act = (qs_act_blk *) params->wdata;
+        block_q8_0 * scratch = (block_q8_0 *) ((char *) params->wdata + (size_t) ne11 * ne12 * nb * sizeof(qs_act_blk)) + (size_t) ith * nb;
+        for (int64_t r = ith; r < ne11 * ne12; r += nth) {
+            const int64_t i12 = r / ne11, i11 = r % ne11;
+            ggml_qs_quantize_act(NBITS, (const float *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]), act + (size_t) r * nb, K, scratch);
+        }
+
+        const int64_t ng = ne01 / 16;
+        const int64_t cg = (int64_t) MAX((int64_t) 1, (ng + nth * 4 - 1) / (nth * 4));
+        const int64_t nchunk0 = (ng + cg - 1) / cg;
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        const size_t bs = op->nb[1] / sizeof(float);
+        int current_chunk = ith;
+        while (current_chunk < nchunk0 * ne12) {
+            const int64_t i12 = current_chunk / nchunk0, g0 = (current_chunk % nchunk0) * cg, g1 = MIN(g0 + cg, ng);
+            float * dst = (float *) ((char *) op->data + i12 * op->nb[2]) + g0 * 16;
+            qs16_mm<NBITS>((int) K, dst, bs, (const char *) src0->data + (size_t) g0 * nb * BSZ, act + (size_t) i12 * ne11 * nb, (int) ne11, (int) ((g1 - g0) * 16));
+            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+        return true;
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        const int64_t nrow = ggml_nrows(t), nblocks = t->ne[0] / QK_QS;
+        GGML_ASSERT(data_size == (size_t) (nrow * nblocks) * (NBITS == 2 ? sizeof(block_qs2) : sizeof(block_qs3)));
+        if (t->ne[1] % 16 != 0 || t->ne[0] % QK_QS != 0 || ggml_n_dims(t) != 2) {
+            return -1;
+        }
+        ggml_repack_qs_16rows(NBITS, t->data, data, nrow, nblocks);
+        return 0;
+    }
+};
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
@@ -5183,6 +5427,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_q2_K, 1, 16, GGML_TYPE_Q8_K> q2_K_16x1_q8_K;
 #endif
 
+    static const ggml::cpu::repack::qs16_tensor_traits<2> qs2_16;
+    static const ggml::cpu::repack::qs16_tensor_traits<3> qs3_16;
+    if ((cur->type == GGML_TYPE_QS2 || cur->type == GGML_TYPE_QS3) && ggml_n_dims(cur) == 2 && cur->ne[1] % 16 == 0 && cur->ne[0] % QK_QS == 0 &&
+        !getenv("GGML_QS_NO_REPACK") && !getenv("GGML_QS_OLD4")) {
+        return cur->type == GGML_TYPE_QS2 ? (const ggml::cpu::tensor_traits *) &qs2_16 : (const ggml::cpu::tensor_traits *) &qs3_16;
+    }
     static const ggml::cpu::repack::tensor_traits<block_qs2, 8, 4, GGML_TYPE_Q8_0> qs2_4x8_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_qs3, 8, 4, GGML_TYPE_Q8_0> qs3_4x8_q8_0;
     if ((cur->type == GGML_TYPE_QS2 || cur->type == GGML_TYPE_QS3) && cur->ne[1] % 4 == 0 && !getenv("GGML_QS_NO_REPACK")) {
