@@ -113,6 +113,15 @@ void ggml_vec_dot_iq1_m_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
 void ggml_vec_dot_iq4_nl_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
+// multi-column K-quant dot: one weight row (n values) against nc (1..4) Q8_K activation columns, the weight
+// super-blocks are unpacked once; column c of vy starts at (char*)vy + c*by, its result goes to s[c*bs]
+// (bs in floats). Only provided on AArch64 NEON (GGML_HAVE_VEC_DOT_NCOLS); results equal the vec_dot ones.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define GGML_HAVE_VEC_DOT_NCOLS 1
+void ggml_vec_dot_q5_K_q8_K_ncols(int n, int nc, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, size_t by);
+void ggml_vec_dot_q6_K_q8_K_ncols(int n, int nc, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, size_t by);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

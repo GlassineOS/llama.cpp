@@ -15460,6 +15460,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Q5_K / Q6_K x Q8_K multi-column kernels (weight unpacked once for 2..4 columns, tiles of up to 4 over 2..8 columns)
+    for (ggml_type type_a : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 512 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 130, n, 1024, { 1, 1 }, { 1, 1 }));
+            if (n <= 16) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, n, 2048, { 1, 1 }, { 1, 1 }));
+            }
+        }
+        // batched / broadcast src1 (columns of several matrices share a chunk)
+        for (int n : { 2, 3, 5, 8 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, n, 512, { 2, 3 }, { 1, 1 }));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 37, n, 512, { 1, 1 }, { 3, 2 }));
+        }
+        // large vocabulary-sized output layer
+        for (int n : { 1, 2, 3, 4 }) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128000, n, 2048, { 1, 1 }, { 1, 1 }));
+        }
+    }
+
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
     // sides of that boundary, including an odd row count above it for the row-pair tail.
