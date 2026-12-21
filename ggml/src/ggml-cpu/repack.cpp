@@ -5480,14 +5480,16 @@ static void qs_tm_build_i8(const block_q8_0 * q, int64_t nblk, int8_t * tab, flo
 #endif
 }
 
-// GGML_QS_TMAC_I8: unset / anything else = auto (int8 tables for 2..4 activation rows, exact otherwise); "0" = never; "all" = always
+// GGML_QS_TMAC_I8: unset / anything else = all (int8 tables for every row count: on SDM636 they are
+// faster than the exact tables and the old kernels for 1 row, 2..4 rows and 64-row prompt batches,
+// at +0.0006 mean KLD); "auto" = int8 for 2..4 activation rows, exact otherwise; "0" = never
 enum qs_i8_mode { QS_I8_AUTO = 0, QS_I8_NEVER = 1, QS_I8_ALL = 2 };
 static qs_i8_mode qs_tm_i8_mode() {
     static const qs_i8_mode mode = []() {
         const char * e = getenv("GGML_QS_TMAC_I8");
         if (e && !strcmp(e, "0")) return QS_I8_NEVER;
-        if (e && !strcmp(e, "all")) return QS_I8_ALL;
-        return QS_I8_AUTO;
+        if (e && !strcmp(e, "auto")) return QS_I8_AUTO;
+        return QS_I8_ALL;
     }();
     return mode;
 }

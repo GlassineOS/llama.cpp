@@ -64,7 +64,7 @@ static int one(const char * tm, const char * i8, int quick) {
 #else
     const int tmac_on = !strcmp(tm, "1");
 #endif
-    g_lossy_rows = !tmac_on || !strcmp(i8, "0") ? 0 : !strcmp(i8, "all") ? 1 : 2;
+    g_lossy_rows = !tmac_on || !strcmp(i8, "0") ? 0 : !strcmp(i8, "auto") ? 2 : 1;
     for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); bad += run(GGML_TYPE_QS3, 7680, 48, T[i]); }
     if (!quick) { bad += run(GGML_TYPE_QS2, 2048, 7680, 512); bad += run(GGML_TYPE_QS3, 7680, 2048, 512); }
     bad += run(GGML_TYPE_QS2, 7680, 2048, 7); bad += run(GGML_TYPE_QS3, 7680, 2048, 1); bad += run(GGML_TYPE_QS2, 2048, 7680, 4);
@@ -74,9 +74,9 @@ static int one(const char * tm, const char * i8, int quick) {
 }
 int main(int argc, char ** argv) {
     if (argc >= 3) { const int bad = one(argv[1], argv[2], argc > 3); printf(bad ? "FAILED\n" : "OK\n"); return bad != 0; }
-    // no args: every combination of GGML_QS_TMAC (default / 0 / 1) and GGML_QS_TMAC_I8 (auto / 0 / all) in a child process
+    // no args: every combination of GGML_QS_TMAC (default / 0 / 1) and GGML_QS_TMAC_I8 (default = all / 0 / auto) in a child process
     int bad = 0;
-    const char * tm[] = { "-", "0", "1" }, * i8[] = { "-", "0", "all" };
+    const char * tm[] = { "-", "0", "1" }, * i8[] = { "-", "0", "auto" };
     for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
         if (a == 1 && b > 0) continue;   // T-MAC off: the int8 setting is irrelevant
         char cmd[512]; snprintf(cmd, sizeof cmd, "\"%s\" %s %s", argv[0], tm[a], i8[b]);
