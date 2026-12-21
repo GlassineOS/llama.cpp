@@ -36,16 +36,17 @@ static int run(enum ggml_type ty, int K, int N, int T) {
     ggml_backend_graph_compute(be, g);
     float * a = malloc(sizeof(float) * N * T), * b = malloc(sizeof(float) * N * T);
     ggml_backend_tensor_get(yr, a, 0, sizeof(float) * N * T); ggml_backend_tensor_get(yp, b, 0, sizeof(float) * N * T);
-    int bad = 0; double md = 0;
-    for (int i = 0; i < N * T; i++) { double d = fabs(a[i] - b[i]) / fmax(1.0, fabs(b[i])); if (d > md) md = d; if (d > 1e-4 && bad++ < 4) printf("  t %d n %d: repack %f plain %f\n", i / N, i % N, a[i], b[i]); }
-    printf("%s K %d N %d T %d: max rel diff %.2e, %d bad\n", ggml_type_name(ty), K, N, T, md, bad);
+    int bad = 0, nan = 0; double md = 0, mx = 0;
+    for (int i = 0; i < N * T; i++) { if (isnan(a[i]) || isnan(b[i])) nan++; mx = fmax(mx, fabs(b[i])); double d = fabs(a[i] - b[i]) / fmax(1.0, fabs(b[i])); if (d > md) md = d; if (d > 1e-4 && bad++ < 4) printf("  t %d n %d: repack %f plain %f\n", i / N, i % N, a[i], b[i]); }
+    printf("%s K %d N %d T %d: max rel diff %.2e, %d bad (max |y| %.2f, %d nan)\n", ggml_type_name(ty), K, N, T, md, bad, mx, nan);
+    if (nan || mx == 0) bad++;
     ggml_backend_buffer_free(br); ggml_backend_buffer_free(bp); ggml_backend_buffer_free(bo); ggml_free(cw); ggml_free(cp); ggml_free(cx); ggml_backend_free(be);
     return bad != 0;
 }
 int main(void) {
     int bad = 0; srand(3);
-    const int T[] = { 1, 3, 4, 5, 8, 37 };
-    for (int i = 0; i < 6; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); }
+    const int T[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 37 };
+    for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); }
     bad += run(GGML_TYPE_QS2, 2048, 7680, 512); bad += run(GGML_TYPE_QS3, 2048, 7680, 512); bad += run(GGML_TYPE_QS2, 7680, 2048, 512); bad += run(GGML_TYPE_QS2, 7680, 2048, 7);
     printf(bad ? "FAILED\n" : "OK\n"); return bad != 0;
 }
