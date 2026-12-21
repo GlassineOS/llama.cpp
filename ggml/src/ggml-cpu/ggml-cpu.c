@@ -1211,6 +1211,52 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+// multi-column dot (see quants.h): one weight row against up to 4 activation columns, the row is unpacked once.
+// Used by mul_mat for K-quant weights when 2..8 columns are needed (speculative verification). GGML_CPU_NO_NCOLS=1 disables it.
+typedef void (*ggml_vec_dot_ncols_t)(int n, int nc, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, size_t by);
+
+#define GGML_NCOLS_MAX_SRC1 8 // src1 columns per matrix up to which the multi-column path is used
+
+#ifndef GGML_HAVE_VEC_DOT_NCOLS
+#define GGML_NCOLS_EMU(name, fn) \
+    static void name(int n, int nc, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, size_t by) { \
+        for (int c = 0; c < nc; ++c) { \
+            fn(n, s + c*bs, 0, vx, 0, (const char *) vy + c*by, 0, 1); \
+        } \
+    }
+GGML_NCOLS_EMU(ggml_vec_dot_ncols_emu_q5_K, ggml_vec_dot_q5_K_q8_K)
+GGML_NCOLS_EMU(ggml_vec_dot_ncols_emu_q6_K, ggml_vec_dot_q6_K_q8_K)
+#endif
+
+static ggml_vec_dot_ncols_t ggml_cpu_vec_dot_ncols(enum ggml_type type) {
+#ifdef GGML_HAVE_VEC_DOT_NCOLS
+    static int disabled = -1;
+    if (disabled < 0) {
+        const char * e = getenv("GGML_CPU_NO_NCOLS");
+        disabled = (e && *e && *e != '0') ? 1 : 0;
+    }
+    if (disabled) {
+        return NULL;
+    }
+    switch (type) {
+        case GGML_TYPE_Q5_K: return ggml_vec_dot_q5_K_q8_K_ncols;
+        case GGML_TYPE_Q6_K: return ggml_vec_dot_q6_K_q8_K_ncols;
+        default: break;
+    }
+#else
+    // no NEON kernel: GGML_CPU_NCOLS_EMU=1 runs the multi-column driver over the per-column vec_dot (tests the driver on other archs)
+    const char * e = getenv("GGML_CPU_NCOLS_EMU");
+    if (e && *e && *e != '0') {
+        switch (type) {
+            case GGML_TYPE_Q5_K: return ggml_vec_dot_ncols_emu_q5_K;
+            case GGML_TYPE_Q6_K: return ggml_vec_dot_ncols_emu_q6_K;
+            default: break;
+        }
+    }
+#endif
+    return NULL;
+}
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1233,6 +1279,11 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // stores a BF16 result; an F32 result is stored by ggml_deinterleave_f32
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
     GGML_ASSERT(dst->type == GGML_TYPE_F32 || num_rows_per_vec_dot == 1);
+
+    // multi-column path: needs the scalar (1 row) stream, a src1 laid out as consecutive vec_dot_type rows and 2..8 columns
+    ggml_vec_dot_ncols_t const vec_dot_ncols =
+        (num_rows_per_vec_dot == 1 && ne11 >= 2 && ne11 <= GGML_NCOLS_MAX_SRC1 && !params->use_ref &&
+         (src1_cont || src1->type != vec_dot_type) && nb01 % 8 == 0) ? ggml_cpu_vec_dot_ncols(type) : NULL;
 
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1264,6 +1315,48 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t nr0_split = (ir0_end - ir0_start) / num_rows_per_vec_dot; // rows per stream
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
+
+    if (vec_dot_ncols) {
+        float tmpn[4*16];
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+                const int64_t n = MIN(iir0 + blck_0, ir0_end) - iir0;
+                int64_t ir1 = iir1;
+                while (ir1 < iir1 + blck_1 && ir1 < ir1_end) {
+                    const int64_t i13 = (ir1 / (ne12 * ne1));
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = (ir1 - i13 * ne12 * ne1 - i12 * ne1);
+
+                    // columns of one src1 matrix only (they share the broadcast src0 matrix)
+                    const int64_t r = MIN(MIN(iir1 + blck_1, ir1_end) - ir1, ne1 - i11);
+                    // groups of up to 4, balanced so that a lone column is avoided (5 -> 3+2, 6 -> 3+3, 7 -> 4+3)
+                    const int g = (int) (r <= 4 ? r : (r < 8 ? (r + 1) / 2 : 4));
+
+                    const char * src0_row = (const char*)src0->data + (0 + (i12 / r2) * nb02 + (i13 / r3) * nb03);
+                    const char * src1_col = (const char*)wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    char * dst_col = (char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3);
+
+                    for (int64_t ir0 = iir0; ir0 < iir0 + n; ++ir0) {
+                        vec_dot_ncols(ne00, g, &tmpn[ir0 - iir0], 16, src0_row + ir0 * nb01, src1_col, src1_col_stride);
+                    }
+
+                    for (int c = 0; c < g; ++c) {
+                        char * dc = dst_col + c * nb1;
+                        if (dst->type == GGML_TYPE_F32) {
+                            memcpy((float *) dc + iir0, &tmpn[c*16], n * sizeof(float));
+                        } else {
+                            from_float_dst(&tmpn[c*16], dc + iir0 * nb0, n);
+                        }
+                    }
+                    ir1 += g;
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
