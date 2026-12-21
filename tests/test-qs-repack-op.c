@@ -32,7 +32,7 @@ static int run(enum ggml_type ty, int K, int N, int T) {
     struct ggml_tensor * yr = ggml_mul_mat(cx, wr, x), * yp = ggml_mul_mat(cx, wp, x);
     struct ggml_cgraph * g = ggml_new_graph(cx); ggml_build_forward_expand(g, yr); ggml_build_forward_expand(g, yp);
     ggml_backend_buffer_t bo = ggml_backend_alloc_ctx_tensors_from_buft(cx, ggml_backend_get_default_buffer_type(be));
-    ggml_backend_cpu_set_n_threads(be, 12);
+    ggml_backend_cpu_set_n_threads(be, getenv("TM_THREADS") ? atoi(getenv("TM_THREADS")) : 12);
     ggml_backend_graph_compute(be, g);
     float * a = malloc(sizeof(float) * N * T), * b = malloc(sizeof(float) * N * T);
     ggml_backend_tensor_get(yr, a, 0, sizeof(float) * N * T); ggml_backend_tensor_get(yp, b, 0, sizeof(float) * N * T);
@@ -43,10 +43,18 @@ static int run(enum ggml_type ty, int K, int N, int T) {
     ggml_backend_buffer_free(br); ggml_backend_buffer_free(bp); ggml_backend_buffer_free(bo); ggml_free(cw); ggml_free(cp); ggml_free(cx); ggml_backend_free(be);
     return bad != 0;
 }
-int main(void) {
+int main(int argc, char ** argv) {
+    // layout is chosen per tensor at load from GGML_QS_TMAC (T-MAC tiles vs the 4-row interleave): run both
     int bad = 0; srand(3);
     const int T[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 37 };
-    for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); }
-    bad += run(GGML_TYPE_QS2, 2048, 7680, 512); bad += run(GGML_TYPE_QS3, 2048, 7680, 512); bad += run(GGML_TYPE_QS2, 7680, 2048, 512); bad += run(GGML_TYPE_QS2, 7680, 2048, 7);
+    const char * modes[] = { NULL, "0", "1" };   // NULL = whatever the environment/default says
+    for (int mi = 0; mi < 3; mi++) {
+        if (mi == 0) { if (argc > 1) continue; } else setenv("GGML_QS_TMAC", modes[mi], 1);
+        printf("== GGML_QS_TMAC=%s\n", mi == 0 ? "(default)" : modes[mi]);
+        for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); bad += run(GGML_TYPE_QS3, 7680, 48, T[i]); }
+        bad += run(GGML_TYPE_QS2, 2048, 7680, 512); bad += run(GGML_TYPE_QS3, 2048, 7680, 512); bad += run(GGML_TYPE_QS2, 7680, 2048, 512); bad += run(GGML_TYPE_QS3, 7680, 2048, 512);
+        bad += run(GGML_TYPE_QS2, 7680, 2048, 7); bad += run(GGML_TYPE_QS3, 7680, 2048, 1); bad += run(GGML_TYPE_QS2, 2048, 7680, 4);
+        bad += run(GGML_TYPE_QS2, 2048, 60, 3);   // 60 rows: not a multiple of 16 -> 4-row layout even with T-MAC on
+    }
     printf(bad ? "FAILED\n" : "OK\n"); return bad != 0;
 }
