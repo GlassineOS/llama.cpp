@@ -2127,8 +2127,14 @@ public:
             decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
             batch_embd.set_position_normal(pos, seq_id);
             batch_embd.logits[0] = 1;
+            // the text logits (the LM head, 128k rows) only when the step after this one is text: the end of
+            // the speech, or the last frame of an interleaved speech block before text is due
+            const bool text_next = is_eos || (interleaving && !text_done && slots_left == 1);
+            if (!text_next) { llama_set_logits(lctx, false); }
             double t3 = tp_now();
-            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
+            const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1));
+            if (!text_next) { llama_set_logits(lctx, true); }
+            if (rc != 0) {
                 LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
                 return 1;
             }

@@ -1660,6 +1660,11 @@ void llama_context::set_embeddings(bool value) {
     cparams.embeddings = value;
 }
 
+void llama_context::set_logits(bool value) {
+    // a graph without the LM head is smaller than the reserved one: no re-reserve
+    cparams.no_logits = !value;
+}
+
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
@@ -5058,6 +5063,10 @@ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void *
 
 void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
+}
+
+void llama_set_logits(llama_context * ctx, bool logits) {
+    ctx->set_logits(logits);
 }
 
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
