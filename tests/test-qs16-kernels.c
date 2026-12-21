@@ -12,7 +12,10 @@ void ggml_gemv_qs2_4x8_q8_0(int, float *, size_t, const void *, const void *, in
 void ggml_gemv_qs3_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
 void ggml_gemm_qs2_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
 void ggml_gemm_qs3_4x8_q8_0(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_qs2_4x8_q8_0_rows(int, float *, size_t, const void *, const void *, int, int);
+void ggml_gemm_qs3_4x8_q8_0_rows(int, float *, size_t, const void *, const void *, int, int);
 void ggml_quantize_mat_q8_0_4x8(const float * x, void * vy, int64_t k);
+void ggml_repack_qs_4rows(int nbits, void * dst, const void * src, int64_t nrow, int64_t nblocks);
 void ggml_repack_qs_4rows(int nbits, void * dst, const void * src, int64_t nrow, int64_t nblocks);
 void ggml_repack_qs_16rows(int nbits, void * dst, const void * src, int64_t nrow, int64_t nblocks);
 void ggml_qs_quantize_act(int nbits, const float * x, void * dst, int64_t n, void * scratch);
@@ -38,6 +41,12 @@ static int run(int nbits, int n, int rows, int nr) {
     for (int i = 0; i < rows * nr; i++) { if (isnan(a[i]) || isnan(g[i]) || isnan(ref[i])) nan++; mx = fmax(mx, fabs(ref[i])); double s = fmax(1.0, fabs(ref[i])); e1 = fmax(e1, fabs(a[i] - ref[i]) / s); e2 = fmax(e2, fabs(g[i] - ref[i]) / s); }
     printf("  sample: kernel %.9g generic %.9g vec_dot %.9g\n", a[rows * nr / 2 + 1], g[rows * nr / 2 + 1], ref[rows * nr / 2 + 1]);
     printf("qs%d n %d rows %d nr %d: kernel vs vec_dot %.2e, generic vs vec_dot %.2e (max |ref| %.2f, %d nan)\n", nbits, n, rows, nr, e1, e2, mx, nan);
+    if (nr >= 2 && nr <= 3 && rows % 4 == 0) {
+        uint8_t * w4 = malloc(rs * rows); ggml_repack_qs_4rows(nbits, w4, w, rows, nb);
+        (nbits == 2 ? ggml_gemm_qs2_4x8_q8_0_rows : ggml_gemm_qs3_4x8_q8_0_rows)(n, a, rows, w4, q8, nr, rows);
+        double e3 = 0; for (int i = 0; i < rows * nr; i++) e3 = fmax(e3, fabs(a[i] - ref[i]) / fmax(1.0, fabs(ref[i])));
+        printf("  4-row interleave, %d plain act rows: vs vec_dot %.2e\n", nr, e3); if (!(e3 < 2e-4)) { free(w4); return 1; } free(w4);
+    }
     free(w); free(wr); free(x); free(act); free(scr); free(q8); free(a); free(g); free(ref);
     return !(e1 < 2e-4 && e2 < 2e-4 && !nan && mx > 0);
 }
@@ -62,6 +71,7 @@ static void bench(void) {
             for (int r = 0; r < it; r++) {
                 int m = 0;
                 for (; m + 4 <= nr; m += 4) (nbits == 2 ? ggml_gemm_qs2_4x8_q8_0 : ggml_gemm_qs3_4x8_q8_0)(n, out + m * rows, rows, w4, q4 + (m / 4) * 4 * nb * 34, 4, rows);
+                if (nr - m >= 2) { (nbits == 2 ? ggml_gemm_qs2_4x8_q8_0_rows : ggml_gemm_qs3_4x8_q8_0_rows)(n, out + m * rows, rows, w4, q + m * nb * 34, nr - m, rows); m = nr; }
                 for (; m < nr; m++) (nbits == 2 ? ggml_gemv_qs2_4x8_q8_0 : ggml_gemv_qs3_4x8_q8_0)(n, out + m * rows, rows, w4, q + m * nb * 34, 1, rows);
             }
             const double told = (now() - t0) / it; t0 = now();
