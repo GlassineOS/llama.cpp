@@ -262,6 +262,7 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_QS2     = 140, // symmetric 2-bit, group 32, levels (k-1.5)*d, planar packing (lfm3 lowbit)
         GGML_TYPE_QS3     = 141, // symmetric 3-bit, group 32, levels (k-3.5)*d, low 2 bits planar + high bit plane
+        GGML_TYPE_QS3_256 = 142, // QS3 grid with one scale per 256 weights (3.06 bits per weight)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

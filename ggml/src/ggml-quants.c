@@ -528,6 +528,43 @@ size_t quantize_qs3(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, i
     quantize_row_qs3_ref(src, dst, nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_QS3, n_per_row);
 }
+// QS3_256: as QS3, one scale per 256 weights
+void quantize_row_qs3_256_ref(const float * GGML_RESTRICT x, block_qs3_256 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_QS256 == 0);
+    for (int64_t i = 0; i < k / QK_QS256; i++, x += QK_QS256) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_QS256; j++) {
+            amax = MAX(amax, fabsf(x[j]));
+        }
+        const float d  = amax / 3.5f;
+        const float id = d ? 1.0f / d : 0.0f;
+        memset(&y[i], 0, sizeof(y[i]));
+        y[i].d = GGML_FP32_TO_FP16(d);
+        for (int j = 0; j < QK_QS256; j++) {
+            const int e = j % QK_QS;
+            int c = (int) floorf(x[j] * id + 4.0f);
+            c = c < 0 ? 0 : (c > 7 ? 7 : c);
+            y[i].b[j / QK_QS].qs[e & 7]  |= (uint8_t) ((c & 3) << (2 * (e >> 3)));
+            y[i].b[j / QK_QS].qh[e >> 3] |= (uint8_t) ((c >> 2) << (e & 7));
+        }
+    }
+}
+void dequantize_row_qs3_256(const block_qs3_256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_QS256 == 0);
+    for (int64_t i = 0; i < k / QK_QS256; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int j = 0; j < QK_QS256; j++) {
+            const int e = j % QK_QS;
+            const int c = ((x[i].b[j / QK_QS].qs[e & 7] >> (2 * (e >> 3))) & 3) | (((x[i].b[j / QK_QS].qh[e >> 3] >> (e & 7)) & 1) << 2);
+            y[i*QK_QS256 + j] = ((float) c - 3.5f) * d;
+        }
+    }
+}
+size_t quantize_qs3_256(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_qs3_256_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_QS3_256, n_per_row);
+}
 
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -5808,6 +5845,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_QS3:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_qs3, data, nb);
+            } break;
+        case GGML_TYPE_QS3_256:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_qs3_256, data, nb);
             } break;
         case GGML_TYPE_Q4_0:
             {

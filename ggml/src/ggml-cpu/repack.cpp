@@ -5597,6 +5597,249 @@ template <int NBITS> class qs_tmac_tensor_traits : public tensor_traits_base {
     }
 };
 
+// ---- QS3_256: 3 bit, one scale per 256 weights for the weights AND for the activations; int8 lookup tables only ----
+// Tile of 16 rows per 256-element group: fp16 d[16], then 8 blocks of 192 bytes = the index vectors of the QS3 T-MAC layout
+// (128 bytes planes 0/1, 64 bytes plane 2), i.e. the bytes of 16 plain blocks. Groups are stored chunk-major, G256_CH groups
+// (= TM_CH blocks) per chunk. The activation is scaled once per group (d = max|x| / 127, ties to even), so all 8 blocks add up
+// in integers and there is one float step per group: acc = fmaf((float) A, d_w * sc, acc), sc = 2 * d; groups in order.
+// Per block |A| <= 7 * 8 * 127 = 7112: 4 blocks fit int16. NEON and scalar give identical bits.
+#define G256_CH 2
+static constexpr size_t G256_BYTES = 32 + 8 * 192;
+static_assert(G256_BYTES == 16 * sizeof(block_qs3_256), "qs3_256 tile size");
+
+static inline size_t qs_g256_off(int64_t nt, int64_t ng, int64_t t, int64_t g) {
+    const int64_t c0 = g / G256_CH * G256_CH, n = MIN((int64_t) G256_CH, ng - c0);
+    return (size_t) (c0 * nt + t * n + (g - c0)) * G256_BYTES;
+}
+
+extern "C" void ggml_repack_qs3_256(void * GGML_RESTRICT dst, const void * GGML_RESTRICT src, int64_t nrow, int64_t ng) {
+    const block_qs3_256 * s = (const block_qs3_256 *) src;
+    for (int64_t t = 0; t < nrow / 16; t++) {
+        for (int64_t g = 0; g < ng; g++) {
+            uint8_t * o = (uint8_t *) dst + qs_g256_off(nrow / 16, ng, t, g);
+            memset(o, 0, G256_BYTES);
+            for (int r = 0; r < 16; r++) {
+                const block_qs3_256 & w = s[(16 * t + r) * ng + g];
+                memcpy(o + 2 * r, &w.d, 2);
+                for (int b = 0; b < 8; b++) {
+                    uint8_t * p = o + 32 + 192 * b;
+                    for (int j = 0; j < 32; j++) {
+                        const int c = ((w.b[b].qs[j & 7] >> (2 * (j >> 3))) & 3) | (((w.b[b].qh[j >> 3] >> (j & 7)) & 1) << 2), q = j >> 2, e = j & 3;
+                        p[16 * q + r]             |= (uint8_t) (((c & 1) << e) | (((c >> 1) & 1) << (4 + e)));
+                        p[128 + 16 * (q & 3) + r] |= (uint8_t) ((c >> 2) << (4 * (q >> 2) + e));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// tables of ng groups: tab = ng * 1024 bytes (t8[64][16] per group), sc[g] = 2 * d
+extern "C" void ggml_qs3_256_tables_generic(const float * GGML_RESTRICT x, int64_t ng, int8_t * GGML_RESTRICT tab, float * GGML_RESTRICT sc) {
+    for (int64_t g = 0; g < ng; g++, x += 256, tab += 1024) {
+        float m = 0;
+        for (int i = 0; i < 256; i++) m = MAX(m, fabsf(x[i]));
+        const float d = m / 127.0f, id = m > 1e-30f ? 1.0f / d : 0.0f;
+        sc[g] = 2.0f * d;
+        for (int q = 0; q < 64; q++) {
+            int v[4];
+            for (int e = 0; e < 4; e++) v[e] = (int) nearbyintf(x[4 * q + e] * id);
+            for (int idx = 0; idx < 16; idx++) {
+                int T = 0;
+                for (int e = 0; e < 4; e++) T += ((idx >> e) & 1) ? v[e] : -v[e];
+                tab[16 * q + idx] = (int8_t) ((T + 1 + ((T >> 2) & 1)) >> 2);
+            }
+        }
+    }
+}
+
+extern "C" void ggml_qs3_256_mm_generic(int64_t ng, int64_t nt, int64_t t0, int64_t t1, float * GGML_RESTRICT s, size_t bs,
+                                        const uint8_t * GGML_RESTRICT w, const int8_t * GGML_RESTRICT tab, const float * GGML_RESTRICT sc, int nr) {
+    for (int m = 0; m < nr; m++) {
+        for (int64_t t = t0; t < t1; t++) {
+            float acc[16] = { 0 };
+            for (int64_t g = 0; g < ng; g++) {
+                const uint8_t * o = w + qs_g256_off(nt, ng, t, g);
+                const int8_t * tb = tab + ((size_t) m * ng + g) * 1024;
+                for (int r = 0; r < 16; r++) {
+                    int A = 0;
+                    for (int q = 0; q < 64; q++) {
+                        const uint8_t * p = o + 32 + 192 * (q >> 3);
+                        const int k = q & 7, v = p[16 * k + r];
+                        A += tb[16 * q + (v & 15)] + 2 * tb[16 * q + (v >> 4)] + 4 * tb[16 * q + ((p[128 + 16 * (k & 3) + r] >> (4 * (k >> 2))) & 15)];
+                    }
+                    ggml_half dh; memcpy(&dh, o + 2 * r, 2);
+                    const float f = GGML_CPU_FP16_TO_FP32(dh) * sc[(size_t) m * ng + g];
+                    acc[r] = fmaf((float) A, f, acc[r]);
+                }
+            }
+            memcpy(s + (size_t) m * bs + 16 * t, acc, sizeof(acc));
+        }
+    }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static void qs_g256_tables_neon(const float * GGML_RESTRICT x, int64_t ng, int8_t * GGML_RESTRICT tab, float * GGML_RESTRICT sc) {
+    const int16x8_t s0 = vld1q_s16(qs_tm_sgn[0]), s1 = vld1q_s16(qs_tm_sgn[1]), s2 = vld1q_s16(qs_tm_sgn[2]), one = vdupq_n_s16(1);
+    for (int64_t g = 0; g < ng; g++, x += 256) {
+        float32x4_t mx = vdupq_n_f32(0);
+        for (int i = 0; i < 256; i += 4) mx = vmaxq_f32(mx, vabsq_f32(vld1q_f32(x + i)));
+        const float m = vmaxvq_f32(mx), d = m / 127.0f, id = m > 1e-30f ? 1.0f / d : 0.0f;
+        sc[g] = 2.0f * d;
+        for (int j = 0; j < 256; j += 8, tab += 32) {
+            const int16x8_t X = vcombine_s16(vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j), id))),
+                                             vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(x + j + 4), id))));
+            #define G256_R4(T) vshrq_n_s16(vaddq_s16(vaddq_s16((T), vandq_s16(vshrq_n_s16((T), 2), one)), one), 2)
+            #define G256_GROUP(J, O) { \
+                int16x8_t P = vmulq_laneq_s16(s0, X, 4 * J); P = vmlaq_laneq_s16(P, s1, X, 4 * J + 1); P = vmlaq_laneq_s16(P, s2, X, 4 * J + 2); \
+                const int16x8_t x3 = vdupq_laneq_s16(X, 4 * J + 3); const int16x8_t lo = vsubq_s16(P, x3), hi = vaddq_s16(P, x3); \
+                vst1q_s8(O, vcombine_s8(vmovn_s16(G256_R4(lo)), vmovn_s16(G256_R4(hi)))); }
+            G256_GROUP(0, tab)
+            G256_GROUP(1, tab + 16)
+            #undef G256_GROUP
+            #undef G256_R4
+        }
+    }
+}
+
+// one tile, n groups of a chunk, M activation rows
+template <int M> static inline __attribute__((always_inline)) void qs_g256_tile(const uint8_t * w, int n, const int8_t * tab, size_t ts,
+                                                                               const float * sc, size_t ss, float * out, size_t os, bool first) {
+    const uint8x16_t m15 = vdupq_n_u8(15);
+    for (int l = 0; l < n; l++, w += G256_BYTES) {
+        const uint8_t * wb = w + 32;
+        int32x4_t A[M][4];
+        for (int f = 0; f < 2; f++) {
+            int16x8_t S0[M], S1[M];
+            for (int m = 0; m < M; m++) S0[m] = S1[m] = vdupq_n_s16(0);
+            for (int b = 4 * f; b < 4 * f + 4; b++, wb += 192) {
+                __builtin_prefetch(wb + 1024); __builtin_prefetch(wb + 1088); __builtin_prefetch(wb + 1152);
+                auto step = [&](int g, uint8x16_t v, uint8x16_t i2) __attribute__((always_inline)) {
+                    const uint8x16_t i0 = vandq_u8(v, m15), i1 = vshrq_n_u8(v, 4);
+                    #pragma GCC unroll 4
+                    for (int m = 0; m < M; m++) {
+                        const int8x16_t t = vld1q_s8(tab + m * ts + (size_t) (l * 8 + b) * 128 + g * 16);
+                        const int8x16_t r0 = vqtbl1q_s8(t, i0), r1 = vqtbl1q_s8(t, i1), r2 = vqtbl1q_s8(t, i2);
+                        S0[m] = vmlal_s8(vmlal_s8(vaddw_s8(S0[m], vget_low_s8(r0)), vget_low_s8(r1), vdup_n_s8(2)), vget_low_s8(r2), vdup_n_s8(4));
+                        S1[m] = vmlal_high_s8(vmlal_high_s8(vaddw_high_s8(S1[m], r0), r1, vdupq_n_s8(2)), r2, vdupq_n_s8(4));
+                    }
+                };
+                #pragma GCC unroll 4
+                for (int g = 0; g < 4; g++) {
+                    const uint8x16_t u = vld1q_u8(wb + 128 + 16 * g);
+                    step(g,     vld1q_u8(wb + 16 * g),       vandq_u8(u, m15));
+                    step(g + 4, vld1q_u8(wb + 16 * (g + 4)), vshrq_n_u8(u, 4));
+                }
+            }
+            for (int m = 0; m < M; m++) {
+                if (f == 0) {
+                    A[m][0] = vmovl_s16(vget_low_s16(S0[m])); A[m][1] = vmovl_high_s16(S0[m]);
+                    A[m][2] = vmovl_s16(vget_low_s16(S1[m])); A[m][3] = vmovl_high_s16(S1[m]);
+                } else {
+                    A[m][0] = vaddw_s16(A[m][0], vget_low_s16(S0[m])); A[m][1] = vaddw_high_s16(A[m][1], S0[m]);
+                    A[m][2] = vaddw_s16(A[m][2], vget_low_s16(S1[m])); A[m][3] = vaddw_high_s16(A[m][3], S1[m]);
+                }
+            }
+        }
+        for (int m = 0; m < M; m++) {
+            for (int q = 0; q < 4; q++) {
+                const float32x4_t dw = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16((const uint16_t *) w + 4 * q)));
+                const float32x4_t o = first && l == 0 ? vdupq_n_f32(0) : vld1q_f32(out + m * os + 4 * q);
+                vst1q_f32(out + m * os + 4 * q, vfmaq_f32(o, vcvtq_f32_s32(A[m][q]), vmulq_n_f32(dw, sc[m * ss + l])));
+            }
+        }
+    }
+}
+template <int M> static __attribute__((noinline)) void qs_g256_chunk(int64_t ng, int64_t nt, int64_t t0, int64_t t1, int64_t c, float * s, size_t bs,
+                                                                     const uint8_t * w, const int8_t * tab, const float * sc) {
+    const int n = (int) MIN((int64_t) G256_CH, ng - c);
+    for (int64_t t = t0; t < t1; t++) {
+        qs_g256_tile<M>(w + qs_g256_off(nt, ng, t, c), n, tab + c * 1024, (size_t) ng * 1024, sc + c, (size_t) ng, s + 16 * t, bs, c == 0);
+    }
+}
+#endif
+
+extern "C" void ggml_qs3_256_tables(const float * x, int64_t ng, int8_t * tab, float * sc) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    qs_g256_tables_neon(x, ng, tab, sc);
+#else
+    ggml_qs3_256_tables_generic(x, ng, tab, sc);
+#endif
+}
+
+extern "C" void ggml_qs3_256_mm(int64_t ng, int64_t nt, int64_t t0, int64_t t1, float * s, size_t bs, const uint8_t * w, const int8_t * tab, const float * sc, int nr) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (int64_t c = 0; c < ng; c += G256_CH) {
+        for (int m = 0; m < nr; m += 4) {
+            const int8_t * tm = tab + (size_t) m * ng * 1024; const float * sm = sc + (size_t) m * ng; float * sd = s + (size_t) m * bs;
+            switch (nr - m) {
+                case 1:  qs_g256_chunk<1>(ng, nt, t0, t1, c, sd, bs, w, tm, sm); break;
+                case 2:  qs_g256_chunk<2>(ng, nt, t0, t1, c, sd, bs, w, tm, sm); break;
+                case 3:  qs_g256_chunk<3>(ng, nt, t0, t1, c, sd, bs, w, tm, sm); break;
+                default: qs_g256_chunk<4>(ng, nt, t0, t1, c, sd, bs, w, tm, sm); break;
+            }
+        }
+    }
+#else
+    ggml_qs3_256_mm_generic(ng, nt, t0, t1, s, bs, w, tab, sc, nr);
+#endif
+}
+
+class qs3_256_tensor_traits : public tensor_traits_base {
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        size = (size_t) ggml_nrows(op->src[1]) * (op->src[1]->ne[0] / QK_QS256) * (1024 + sizeof(float)) + 64;
+        return true;
+        GGML_UNUSED(n_threads);
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        const int ith = params->ith, nth = params->nth;
+        const int64_t K = src1->ne[0], ng = K / QK_QS256, ne11 = src1->ne[1], ne12 = src1->ne[2], R = ne11 * ne12, nt = src0->ne[1] / 16;
+        GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1 && src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(src0->ne[1] % 16 == 0 && src0->ne[0] == K && src1->nb[0] == sizeof(float));
+
+        int8_t * tab = (int8_t *) params->wdata;
+        float *  sc  = (float *) (tab + (size_t) R * ng * 1024);
+
+        // phase 1: the tables of the R * ng activation groups, split evenly over the threads
+        for (int64_t b = R * ng * ith / nth; b < R * ng * (ith + 1) / nth; b++) {
+            const int64_t r = b / ng;
+            const float * x = (const float *) ((const char *) src1->data + (r % ne11) * src1->nb[1] + (r / ne11) * src1->nb[2]);
+            ggml_qs3_256_tables(x + (b % ng) * QK_QS256, 1, tab + (size_t) b * 1024, sc + b);
+        }
+
+        const int64_t cg = MAX((int64_t) 1, (nt + nth * 8 - 1) / (nth * 8)), nchunk0 = (nt + cg - 1) / cg;
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        int current_chunk = ith;
+        while (current_chunk < nchunk0 * ne12) {
+            const int64_t i12 = current_chunk / nchunk0, t0 = (current_chunk % nchunk0) * cg, t1 = MIN(t0 + cg, nt);
+            ggml_qs3_256_mm(ng, nt, t0, t1, (float *) ((char *) op->data + i12 * op->nb[2]), op->nb[1] / sizeof(float), (const uint8_t *) src0->data,
+                            tab + (size_t) i12 * ne11 * ng * 1024, sc + (size_t) i12 * ne11 * ng, (int) ne11);
+            current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+        return true;
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        const int64_t nrow = ggml_nrows(t), ng = t->ne[0] / QK_QS256;
+        GGML_ASSERT(data_size == (size_t) (nrow * ng) * sizeof(block_qs3_256));
+        ggml_repack_qs3_256(t->data, data, nrow, ng);
+        return 0;
+    }
+};
+
 // GGML_QS_TMAC: unset = on for ARM NEON builds, off elsewhere; "0" = off; anything else = on (scalar reference on non-ARM)
 static bool qs_tmac_enabled() {
     const char * e = getenv("GGML_QS_TMAC");
@@ -6057,6 +6300,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     if ((cur->type == GGML_TYPE_QS2 || cur->type == GGML_TYPE_QS3) && ggml_n_dims(cur) == 2 && cur->ne[1] % 16 == 0 && cur->ne[0] % QK_QS == 0 &&
         ggml::cpu::repack::qs_tmac_enabled() && !getenv("GGML_QS_NO_REPACK")) {
         return cur->type == GGML_TYPE_QS2 ? (const ggml::cpu::tensor_traits *) &qs2_tmac : (const ggml::cpu::tensor_traits *) &qs3_tmac;
+    }
+    static const ggml::cpu::repack::qs3_256_tensor_traits qs3_256_tmac;
+    if (cur->type == GGML_TYPE_QS3_256 && ggml_n_dims(cur) == 2 && cur->ne[1] % 16 == 0 && ggml::cpu::repack::qs_tmac_enabled() && !getenv("GGML_QS_NO_REPACK")) {
+        return &qs3_256_tmac;
     }
     static const ggml::cpu::repack::tensor_traits<block_qs2, 8, 4, GGML_TYPE_Q8_0> qs2_4x8_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_qs3, 8, 4, GGML_TYPE_Q8_0> qs3_4x8_q8_0;

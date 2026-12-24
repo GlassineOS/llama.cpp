@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+static int g_tmac = 0;
 static int g_lossy_rows = 0;   // T-MAC layout active and GGML_QS_TMAC_I8 selects int8 tables for this T: compare with a lossy tolerance
 static int lossy(int T) { return g_lossy_rows == 1 && T >= 1 ? 1 : g_lossy_rows == 2 && T >= 2 && T <= 4; }
 static int run(enum ggml_type ty, int K, int N, int T) {
@@ -39,7 +40,7 @@ static int run(enum ggml_type ty, int K, int N, int T) {
     float * a = malloc(sizeof(float) * N * T), * b = malloc(sizeof(float) * N * T);
     ggml_backend_tensor_get(yr, a, 0, sizeof(float) * N * T); ggml_backend_tensor_get(yp, b, 0, sizeof(float) * N * T);
     int bad = 0, nan = 0; double md = 0, mx = 0, se = 0, ss = 0;
-    const int ly = lossy(T) && N % 16 == 0;   // 60-row case keeps the exact 4-row path
+    const int ly = ty == GGML_TYPE_QS3_256 ? g_tmac && N % 16 == 0 : lossy(T) && N % 16 == 0;   // 60-row case keeps the exact 4-row path
     for (int i = 0; i < N * T; i++) { if (isnan(a[i]) || isnan(b[i])) nan++; mx = fmax(mx, fabs(b[i])); ss += (double) b[i] * b[i]; se += (double) (a[i] - b[i]) * (a[i] - b[i]); double d = fabs(a[i] - b[i]) / fmax(1.0, fabs(b[i])); if (d > md) md = d; if (!ly && d > 1e-4 && bad++ < 4) printf("  t %d n %d: repack %f plain %f\n", i / N, i % N, a[i], b[i]); }
     if (ly) {   // int8 tables: relative rms error over the output + max error relative to the rms
         const double rms = sqrt(ss / (N * T)), rel = ss > 0 ? sqrt(se / ss) : 0; double me = 0;
@@ -64,8 +65,14 @@ static int one(const char * tm, const char * i8, int quick) {
 #else
     const int tmac_on = !strcmp(tm, "1");
 #endif
+    g_tmac = tmac_on;
     g_lossy_rows = !tmac_on || !strcmp(i8, "0") ? 0 : !strcmp(i8, "auto") ? 2 : 1;
     for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS2, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3, 2048, 64, T[i]); bad += run(GGML_TYPE_QS2, 7680, 32, T[i]); bad += run(GGML_TYPE_QS3, 7680, 48, T[i]); }
+    if (tmac_on) {   // QS3_256 has the table layout only: otherwise the loader keeps it in a plain buffer (vec_dot, test-qs3-256)
+        for (int i = 0; i < 10; i++) { bad += run(GGML_TYPE_QS3_256, 2048, 64, T[i]); bad += run(GGML_TYPE_QS3_256, 7680, 48, T[i]); }
+        bad += run(GGML_TYPE_QS3_256, 7680, 2048, 5);
+        if (!quick) bad += run(GGML_TYPE_QS3_256, 2048, 7680, 512);
+    }
     if (!quick) { bad += run(GGML_TYPE_QS2, 2048, 7680, 512); bad += run(GGML_TYPE_QS3, 7680, 2048, 512); }
     bad += run(GGML_TYPE_QS2, 7680, 2048, 7); bad += run(GGML_TYPE_QS3, 7680, 2048, 1); bad += run(GGML_TYPE_QS2, 2048, 7680, 4);
     bad += run(GGML_TYPE_QS3, 2048, 7680, 3);

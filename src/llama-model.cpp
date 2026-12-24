@@ -2349,6 +2349,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
             }
+            if (name == "output_screen.weight") {
+                return true; // only read by archs that build it through build_lora_mm (lfm3)
+            }
             if (name.compare(0, 4, "blk.") != 0) {
                 return false;
             }
