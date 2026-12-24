@@ -218,6 +218,13 @@ typedef struct {
     uint8_t qh[QK_QS / 8];
 } block_qs3;
 static_assert(sizeof(block_qs3) == sizeof(ggml_half) + QK_QS / 4 + QK_QS / 8, "wrong qs3 block size/padding");
+// QS3_256: the QS3 grid with one scale per 256 weights; b[k] packs elements 32*k .. 32*k+31 as in block_qs3
+#define QK_QS256 256
+typedef struct {
+    ggml_half d;
+    struct { uint8_t qs[QK_QS / 4]; uint8_t qh[QK_QS / 8]; } b[QK_QS256 / QK_QS];
+} block_qs3_256;
+static_assert(sizeof(block_qs3_256) == sizeof(ggml_half) + QK_QS256 / 4 + QK_QS256 / 8, "wrong qs3_256 block size/padding");
 
 #define QK4_0 32
 typedef struct {

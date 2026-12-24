@@ -677,6 +677,7 @@ void ggml_compute_forward_add(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1137,6 +1138,7 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1272,6 +1274,7 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5039,6 +5042,7 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5372,6 +5376,7 @@ void ggml_compute_forward_set(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5601,6 +5606,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -6311,6 +6317,7 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_QS2:
         case GGML_TYPE_QS3:
+        case GGML_TYPE_QS3_256:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -12472,6 +12479,81 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// dst (= src0, in place): [n_row, n_col] coarse scores of the rows of src2 against the columns of src1.
+// The k best rows of every column get their exact dot product; the others keep the coarse score.
+static void ggml_compute_forward_refine_top_k(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[1]; // [n, n_col]
+    const ggml_tensor * w = dst->src[2]; // [n, n_row]
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->data == dst->src[0]->data);
+    GGML_ASSERT(w->ne[0] == x->ne[0] && w->ne[1] == dst->ne[0] && ggml_nrows(x) == ggml_nrows(dst));
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(dst) && w->ne[2] == 1 && w->ne[3] == 1);
+
+    const int64_t n     = x->ne[0];
+    const int64_t n_row = dst->ne[0];
+    const int64_t n_col = ggml_nrows(dst);
+    const int64_t k     = std::min<int64_t>(n_row, ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS));
+    if (k <= 0) {
+        return;
+    }
+
+    const ggml_type_traits_cpu * tr = ggml_get_type_traits_cpu(w->type);
+    const ggml_type vt = tr->vec_dot_type;
+    GGML_ASSERT(tr->vec_dot != nullptr);
+    const auto from_float = ggml_get_type_traits_cpu(vt)->from_float;
+    GGML_ASSERT(vt == GGML_TYPE_F32 || from_float != nullptr);
+
+    std::vector<std::pair<float, int32_t>> heap; // min-heap on the score
+    std::vector<uint8_t> q;
+    heap.reserve(k);
+
+    // one column = one task: a column is a scan of n_row floats plus k dot products
+    for (int64_t c = params->ith; c < n_col; c += params->nth) {
+        float       * s  = (float *) dst->data + c*n_row;
+        const float * xc = (const float *) x->data + c*n;
+
+        const auto cmp = std::greater<std::pair<float, int32_t>>();
+        heap.clear();
+        for (int64_t i = 0; i < k; i++) {
+            heap.emplace_back(s[i], (int32_t) i);
+        }
+        std::make_heap(heap.begin(), heap.end(), cmp);
+        float lo = heap.front().first;
+
+        for (int64_t i = k; i < n_row; i += 8) {
+            const int64_t e = std::min(i + 8, n_row);
+            float m = s[i];
+            for (int64_t j = i + 1; j < e; j++) {
+                m = std::max(m, s[j]);
+            }
+            if (!(m > lo)) {
+                continue;
+            }
+            for (int64_t j = i; j < e; j++) {
+                if (s[j] > lo) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    heap.back() = { s[j], (int32_t) j };
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                    lo = heap.front().first;
+                }
+            }
+        }
+
+        const void * v = xc;
+        if (vt != GGML_TYPE_F32) {
+            q.resize(ggml_row_size(vt, n));
+            from_float(xc, q.data(), n);
+            v = q.data();
+        }
+        for (const auto & h : heap) {
+            tr->vec_dot((int) n, s + h.second, 0, (const char *) w->data + h.second*w->nb[1], 0, v, 0, 1);
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12480,6 +12562,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_refine_top_k", ggml_compute_forward_refine_top_k },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

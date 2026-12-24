@@ -26,6 +26,8 @@ GlassineOS/assistant); this page says what is in the fork and how to use and tes
 | Several tokens per weight read (QS) | `ggml-cpu/repack.cpp` (#3) | 2- and 3-row gemm over the 4-row interleave; a 16-row layout behind `GGML_QS_16ROW=1`. |
 | Several tokens per weight read (Q5_K / Q6_K) | `arch/arm/quants.c`, `ggml-cpu.c` (#4) | `ggml_vec_dot_q5_K_q8_K_ncols` / `_q6_K_`: one unpack for up to 4 columns; used for 2–8 columns (the output layer when several positions need logits, e.g. checking drafts). `GGML_CPU_NO_NCOLS=1` = the old path. |
 | Lookup-table (T-MAC) matmul for QS | `ggml-cpu/repack.cpp` (#5) | 16-row layout chosen at load (rows % 16 == 0); the signed sums of each group of 4 activations are tabulated once per token and picked by the weight bits (`TBL` per bit plane). Exact (int16) and int8 tables; int8 by default. |
+| QS3_256 weight type | `ggml`, `ggml-cpu/repack.cpp` | 3.06 bits per weight: the QS3 grid with one scale per 256 weights. Lookup-table kernels only (one activation scale per 256, integer sums over the group); without them (`GGML_QS_TMAC=0`, non-ARM) a plain C `vec_dot`, which is slow. |
+| Output-layer screen | `src/models/lfm3.cpp`, `ggml-cpu/ops.cpp` | optional tensor `output_screen.weight` (2-bit rotated copy of the output layer): scores all words coarsely, then computes the best K exactly. `LLAMA_OUTPUT_SCREEN_K` (default 64, `0` = full layer). |
 
 ## Switches (environment, read once per process)
 
@@ -52,6 +54,8 @@ settings.
 - `tests/test-qs-extreme`: saturation and int16-headroom cases for the 4-row kernels.
 - `tests/test-q5k-multicol`: multi-column Q5_K/Q6_K bit-identical to one column at a time
   (`./test-q5k-multicol q5k 128000 2048 THREADS REPS [--old]` doubles as the benchmark).
+- `tests/test-qs3-256`: QS3_256 against the float product and, bit for bit, the scalar reference; the digest it prints
+  must match between qemu-aarch64 and x86. `tests/test-refine-top-k`: the exact second step of the output-layer screen.
 - `test-backend-ops -o MUL_MAT` for q5_K/q6_K.
 
 Run the aarch64 tests under `qemu-aarch64-static` in a container (no host binfmt

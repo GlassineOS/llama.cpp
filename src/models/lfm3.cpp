@@ -1,6 +1,8 @@
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
+#include <cstdlib>
+
 void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -38,6 +40,8 @@ void llama_model_lfm3::load_arch_tensors(llama_model_loader &) {
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
     if (output == NULL) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+        // optional, only next to a tied output layer (its exact rows are read from the token embedding)
+        output_screen = create_tensor(tn(LLM_TENSOR_OUTPUT_SCREEN, "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
     }
 
     int rope_freqs_flag = 0;
@@ -93,6 +97,15 @@ std::unique_ptr<llm_graph_context> llama_model_lfm3::build_arch_graph(const llm_
         return std::make_unique<graph<true>>(params);
     }
     return std::make_unique<graph<false>>(params);
+}
+
+// LLAMA_OUTPUT_SCREEN_K: rows that get exact logits when the model has output_screen.weight (0 = the full output layer)
+static int output_screen_k() {
+    static const int k = [] {
+        const char * e = getenv("LLAMA_OUTPUT_SCREEN_K");
+        return e ? std::max(0, atoi(e)) : 64;
+    }();
+    return k;
 }
 
 template <bool decision>
@@ -201,7 +214,16 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    const int screen_k = model.output_screen ? output_screen_k() : 0;
+    if (screen_k > 0) {
+        // coarse logits for the whole vocabulary, then exact logits for the best screen_k rows of each output
+        ggml_tensor * args[] = { cur, model.tok_embd };
+        ggml_tensor * coarse = build_lora_mm(model.output_screen, cur);
+        cur = ggml_custom_inplace(ctx0, coarse, args, 2, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_refine_top_k"));
+        cur->op_params[GGML_INTERNAL_OP_PARAMS] = screen_k;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
